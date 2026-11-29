@@ -32,11 +32,13 @@ export interface TabLog {
   id: string;
   session_id: string;
   timestamp_label: string;
-  visual_content: string | null;
+  visual_summary: string | null;
   audio_transcript: string | null;
   combined_summary: string | null;
+  source_type: CaptureTarget | string;
   is_pinned: boolean;
-  created_at: string;
+  captured_at: string;
+  created_at?: string;
 }
 
 export interface CapturePayload {
@@ -46,6 +48,7 @@ export interface CapturePayload {
   audio_mime?: string | null;
   session_type: SessionMode;
   target_chat_filter?: string | null;
+  source_type?: CaptureTarget;
   is_pinned?: boolean;
 }
 

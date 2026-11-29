@@ -9,7 +9,6 @@ import {
   Download,
   FileText,
   FolderOpen,
-  KeyRound,
   Layers,
   Loader2,
   MessageSquareText,
@@ -19,6 +18,7 @@ import {
   Pin,
   Play,
   Radio,
+  RefreshCw,
   Settings,
   Square,
   Users,
@@ -104,6 +104,9 @@ export default function TabNotePage() {
   const rafRef = useRef<number | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const initialCaptureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const captureTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const clockTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -113,7 +116,9 @@ export default function TabNotePage() {
   const sessionIdRef = useRef(currentSessionId);
   const sessionModeRef = useRef(sessionMode);
   const targetFilterRef = useRef(targetChatFilter);
+  const captureTargetRef = useRef(captureTarget);
   const elapsedRef = useRef(elapsedSeconds);
+  const logsRef = useRef<TabLog[]>(logs);
 
   useEffect(() => {
     credentialsRef.current = credentials;
@@ -140,8 +145,16 @@ export default function TabNotePage() {
   }, [targetChatFilter]);
 
   useEffect(() => {
+    captureTargetRef.current = captureTarget;
+  }, [captureTarget]);
+
+  useEffect(() => {
     elapsedRef.current = elapsedSeconds;
   }, [elapsedSeconds]);
+
+  useEffect(() => {
+    logsRef.current = logs;
+  }, [logs]);
 
   const buildHeaders = useCallback(
     (creds: CredentialsConfig = credentialsRef.current): Record<string, string> => {
@@ -152,6 +165,9 @@ export default function TabNotePage() {
         "x-ai-provider": creds.aiProvider,
       };
       if (activeKey.trim()) headers["x-ai-key"] = activeKey.trim();
+      if (creds.geminiKey.trim())
+        headers["x-gemini-key"] = creds.geminiKey.trim();
+      if (creds.groqKey.trim()) headers["x-groq-key"] = creds.groqKey.trim();
       if (creds.supabaseUrl.trim())
         headers["x-supabase-url"] = creds.supabaseUrl.trim();
       if (creds.supabaseKey.trim())
@@ -216,6 +232,10 @@ export default function TabNotePage() {
   };
 
   const cleanupMedia = useCallback(() => {
+    if (initialCaptureTimerRef.current) {
+      clearTimeout(initialCaptureTimerRef.current);
+      initialCaptureTimerRef.current = null;
+    }
     if (captureTimerRef.current) {
       clearInterval(captureTimerRef.current);
       captureTimerRef.current = null;
@@ -373,26 +393,37 @@ export default function TabNotePage() {
               sessionModeRef.current === "chat"
                 ? targetFilterRef.current.trim() || null
                 : null,
+            source_type: captureTargetRef.current,
             is_pinned: isPinned,
           }),
         });
 
-        const data = (await res.json()) as {
+        let data: {
           skipped?: boolean;
           reason?: string;
           log?: TabLog | null;
           error?: string;
-        };
+        } = {};
+        try {
+          data = (await res.json()) as typeof data;
+        } catch {
+          // Non-JSON response body
+        }
 
         if (!res.ok) {
-          setErrorMessage(data.error || "Capture analysis failed.");
+          setErrorMessage(
+            data.error ||
+              `Capture failed (HTTP ${res.status}${res.statusText ? `: ${res.statusText}` : ""}).`
+          );
           return;
         }
 
         if (data.skipped) {
           setStatusMessage(data.reason || "Skipped unrelated frame.");
         } else if (data.log) {
-          setLogs((prev) => [...prev, data.log as TabLog]);
+          const savedLog = data.log;
+          logsRef.current = [...logsRef.current, savedLog];
+          setLogs((prev) => [...prev, savedLog]);
           setStatusMessage(
             isPinned
               ? "Pinned moment saved to Supabase Content Log."
@@ -472,6 +503,40 @@ export default function TabNotePage() {
     setStatusMessage(null);
 
     try {
+      // 1. Create Supabase session FIRST before opening getDisplayMedia()
+      const sessionRes = await fetch("/api/sessions", {
+        method: "POST",
+        headers: buildHeaders(),
+        body: JSON.stringify({
+          session_type: sessionMode,
+          target_chat_filter:
+            sessionMode === "chat" ? targetChatFilter.trim() || null : null,
+        }),
+      });
+
+      let sessionData: {
+        session?: TabSession;
+        error?: string;
+      } = {};
+      try {
+        sessionData = (await sessionRes.json()) as typeof sessionData;
+      } catch {
+        // Non-JSON error response
+      }
+
+      if (!sessionRes.ok || !sessionData.session) {
+        setSupabaseConnected(false);
+        setErrorMessage(
+          sessionData.error ||
+            `Could not create session in Supabase (HTTP ${sessionRes.status}). Check your Supabase credentials and schema.`
+        );
+        return;
+      }
+
+      const newSession = sessionData.session;
+      setSupabaseConnected(true);
+
+      // 2. Open browser screen/tab/window capture picker
       type ExtendedDisplayMediaOptions = DisplayMediaStreamOptions & {
         preferCurrentTab?: boolean;
       };
@@ -502,34 +567,9 @@ export default function TabNotePage() {
         videoRef.current.srcObject = stream;
       }
 
-      // Create Supabase session
-      const sessionRes = await fetch("/api/sessions", {
-        method: "POST",
-        headers: buildHeaders(),
-        body: JSON.stringify({
-          session_type: sessionMode,
-          target_chat_filter:
-            sessionMode === "chat" ? targetChatFilter.trim() || null : null,
-        }),
-      });
-
-      const sessionData = (await sessionRes.json()) as {
-        session?: TabSession;
-        error?: string;
-      };
-
-      if (!sessionRes.ok || !sessionData.session) {
-        cleanupMedia();
-        setErrorMessage(
-          sessionData.error ||
-            "Could not create session in Supabase. Check your Supabase credentials."
-        );
-        return;
-      }
-
-      const newSession = sessionData.session;
       setCurrentSessionId(newSession.id);
       sessionIdRef.current = newSession.id;
+      logsRef.current = [];
       setLogs([]);
       setFinalNote(null);
       setElapsedSeconds(0);
@@ -538,7 +578,6 @@ export default function TabNotePage() {
       isPausedRef.current = false;
       setIsRecording(true);
       isRecordingRef.current = true;
-      setSupabaseConnected(true);
 
       startAudioMonitor(stream);
 
@@ -558,13 +597,22 @@ export default function TabNotePage() {
         }
       }, 1000);
 
+      // Trigger first capture chunk after 2 seconds so logs start populating immediately
+      initialCaptureTimerRef.current = setTimeout(() => {
+        if (!isPausedRef.current && isRecordingRef.current) {
+          void sendCaptureChunk(false);
+        }
+      }, 2000);
+
       captureTimerRef.current = setInterval(() => {
         if (!isPausedRef.current && isRecordingRef.current) {
           void sendCaptureChunk(false);
         }
       }, CAPTURE_INTERVAL_MS);
 
-      setStatusMessage("Recording active. Capturing every 15 seconds.");
+      setStatusMessage(
+        "Recording active. Initial capture in 2s, then every 15 seconds."
+      );
     } catch (err) {
       cleanupMedia();
       const msg =
@@ -596,6 +644,60 @@ export default function TabNotePage() {
     void sendCaptureChunk(true);
   };
 
+  const summarizeSession = useCallback(
+    async (sid: string) => {
+      if (logsRef.current.length === 0) {
+        setFinalNote(null);
+        setStatusMessage(null);
+        setErrorMessage(
+          "No content logs were captured in this session (0 entries). Note generation was skipped to avoid creating a blank note."
+        );
+        return;
+      }
+
+      setIsSummarizing(true);
+      setStatusMessage("Synthesizing structured notes...");
+      setErrorMessage(null);
+
+      try {
+        const res = await fetch(`/api/sessions/${sid}/summarize`, {
+          method: "POST",
+          headers: buildHeaders(),
+        });
+        let data: {
+          final_note?: StructuredNote;
+          error?: string;
+        } = {};
+        try {
+          data = (await res.json()) as typeof data;
+        } catch {
+          // Non-JSON response
+        }
+
+        if (!res.ok || !data.final_note) {
+          setErrorMessage(
+            data.error ||
+              `Failed to generate structured note (HTTP ${res.status}).`
+          );
+          setStatusMessage(null);
+          return;
+        }
+
+        setFinalNote(data.final_note);
+        setStatusMessage("Note generated and saved to Supabase.");
+        void fetchSavedSessions();
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Summarization failed.";
+        setErrorMessage(msg);
+        setStatusMessage(null);
+      } finally {
+        setIsSummarizing(false);
+      }
+    },
+    [buildHeaders, fetchSavedSessions]
+  );
+
   const handleStopAndSummarize = async () => {
     const sid = sessionIdRef.current;
     setIsRecording(false);
@@ -611,36 +713,12 @@ export default function TabNotePage() {
     cleanupMedia();
 
     if (!sid) return;
+    await summarizeSession(sid);
+  };
 
-    setIsSummarizing(true);
-    setStatusMessage("Synthesizing structured notes...");
-    setErrorMessage(null);
-
-    try {
-      const res = await fetch(`/api/sessions/${sid}/summarize`, {
-        method: "POST",
-        headers: buildHeaders(),
-      });
-      const data = (await res.json()) as {
-        final_note?: StructuredNote;
-        error?: string;
-      };
-
-      if (!res.ok || !data.final_note) {
-        setErrorMessage(data.error || "Failed to generate structured note.");
-        setStatusMessage(null);
-        return;
-      }
-
-      setFinalNote(data.final_note);
-      setStatusMessage("Note generated and saved to Supabase.");
-      void fetchSavedSessions();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Summarization failed.";
-      setErrorMessage(msg);
-    } finally {
-      setIsSummarizing(false);
-    }
+  const handleRegenerateNote = async () => {
+    if (!currentSessionId || isRecording || isSummarizing) return;
+    await summarizeSession(currentSessionId);
   };
 
   const handleLoadSession = async (sessionId: string) => {
@@ -665,7 +743,9 @@ export default function TabNotePage() {
       setCurrentSessionId(data.session.id);
       setSessionMode(data.session.session_type === "chat" ? "chat" : "meeting");
       setTargetChatFilter(data.session.target_chat_filter || "");
-      setLogs(data.logs || []);
+      const loadedLogs = data.logs || [];
+      logsRef.current = loadedLogs;
+      setLogs(loadedLogs);
       setFinalNote(data.session.final_note || null);
       setStatusMessage(`Loaded "${data.session.title}".`);
     } catch (err) {
@@ -710,54 +790,6 @@ export default function TabNotePage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {/* API Keys Badge */}
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
-                hasCustomApiKey
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                  : "border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100"
-              }`}
-              title="Click to configure Gemini or Groq API keys"
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  hasCustomApiKey ? "bg-emerald-500" : "bg-amber-500"
-                }`}
-              />
-              <KeyRound className="h-3.5 w-3.5" />
-              <span>
-                API Keys:{" "}
-                {hasCustomApiKey
-                  ? credentials.aiProvider === "groq"
-                    ? "Groq Ready"
-                    : "Gemini Ready"
-                  : "Env Fallback"}
-              </span>
-            </button>
-
-            {/* Supabase Badge */}
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
-                supabaseReady
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                  : "border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100"
-              }`}
-              title="Click to configure Supabase URL & Anon Key"
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  supabaseReady ? "bg-emerald-500" : "bg-amber-500"
-                }`}
-              />
-              <span>
-                Supabase: {supabaseReady ? "Connected" : "Needs Setup"}
-              </span>
-            </button>
-
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
@@ -766,16 +798,60 @@ export default function TabNotePage() {
               <Settings className="h-3.5 w-3.5" />
               Configure Keys
             </button>
+
+            {/* API Status Pill */}
+            <div
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
+                hasCustomApiKey
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-red-200 bg-red-50 text-red-700"
+              }`}
+              title="Cloud AI API key status"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  hasCustomApiKey ? "bg-emerald-500" : "bg-red-500"
+                }`}
+              />
+              <span>
+                API: {hasCustomApiKey ? "Connected" : "Disconnected"}
+              </span>
+            </div>
+
+            {/* Supabase Status Pill */}
+            <div
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
+                supabaseReady
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-red-200 bg-red-50 text-red-700"
+              }`}
+              title="Supabase connection status"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  supabaseReady ? "bg-emerald-500" : "bg-red-500"
+                }`}
+              />
+              <span>
+                Supabase: {supabaseReady ? "Connected" : "Disconnected"}
+              </span>
+            </div>
           </div>
         </div>
       </header>
 
       {/* Error / Status Banner */}
       {(errorMessage || statusMessage) && (
-        <div className="border-b border-sky-100 bg-sky-50/50 px-5 py-2">
+        <div
+          className={`border-b px-5 py-2.5 ${
+            errorMessage
+              ? "border-red-200 bg-red-50"
+              : "border-sky-100 bg-sky-50/50"
+          }`}
+        >
           <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2 text-xs">
             {errorMessage ? (
-              <span className="font-medium text-rose-600">{errorMessage}</span>
+              <span className="font-semibold text-red-700">{errorMessage}</span>
             ) : (
               <span className="font-medium text-sky-700">{statusMessage}</span>
             )}
@@ -785,7 +861,11 @@ export default function TabNotePage() {
                 setErrorMessage(null);
                 setStatusMessage(null);
               }}
-              className="text-slate-400 hover:text-slate-600"
+              className={
+                errorMessage
+                  ? "font-medium text-red-500 hover:text-red-700"
+                  : "text-slate-400 hover:text-slate-600"
+              }
             >
               Dismiss
             </button>
@@ -1084,12 +1164,12 @@ export default function TabNotePage() {
                         {log.combined_summary}
                       </p>
                     )}
-                    {log.visual_content && (
+                    {log.visual_summary && (
                       <p className="mt-1 text-slate-600">
                         <span className="font-semibold text-slate-700">
                           Visual:
                         </span>{" "}
-                        {log.visual_content}
+                        {log.visual_summary}
                       </p>
                     )}
                     {log.audio_transcript && (
@@ -1137,10 +1217,27 @@ export default function TabNotePage() {
                 </select>
               </div>
 
+              {/* Regenerate Note (for loaded/completed sessions with logs) */}
+              {currentSessionId && !isRecording && (
+                <button
+                  type="button"
+                  disabled={isSummarizing || logs.length === 0}
+                  onClick={() => void handleRegenerateNote()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      isSummarizing ? "animate-spin" : ""
+                    }`}
+                  />
+                  Regenerate Note
+                </button>
+              )}
+
               {/* Save Note as PDF */}
               <button
                 type="button"
-                disabled={!finalNote}
+                disabled={!finalNote || logs.length === 0}
                 onClick={() => finalNote && exportNoteToPdf(finalNote)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-sky-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400"
               >

@@ -23,7 +23,7 @@ export async function GET(
       .from("tab_logs")
       .select("*")
       .eq("session_id", id)
-      .order("created_at", { ascending: true });
+      .order("captured_at", { ascending: true });
 
     if (logsError) {
       return NextResponse.json({ error: logsError.message }, { status: 500 });

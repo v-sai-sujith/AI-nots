@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { generateStructuredNote } from "@/lib/ai-client";
+import { generateStructuredNote } from "@/lib/ai";
 import { resolveRequestConfig } from "@/lib/request-config";
 import { createSupabaseFromRequest } from "@/lib/supabase";
 import type { SessionMode, TabLog } from "@/types/tabnote";
@@ -30,10 +30,20 @@ export async function POST(
       .from("tab_logs")
       .select("*")
       .eq("session_id", sessionId)
-      .order("created_at", { ascending: true });
+      .order("captured_at", { ascending: true });
 
     if (logsError) {
       return NextResponse.json({ error: logsError.message }, { status: 500 });
+    }
+
+    if (!logs || logs.length === 0) {
+      return NextResponse.json(
+        {
+          error:
+            "No captured logs found for this session. Capture content before generating a note.",
+        },
+        { status: 400 }
+      );
     }
 
     const sessionType: SessionMode =
@@ -41,10 +51,11 @@ export async function POST(
 
     const finalNote = await generateStructuredNote({
       provider: config.aiProvider,
-      apiKey: config.aiKey,
+      geminiKey: config.geminiKey,
+      groqKey: config.groqKey,
       sessionType,
       targetChatFilter: session.target_chat_filter,
-      logs: (logs || []) as TabLog[],
+      logs: logs as TabLog[],
     });
 
     const { data: updatedSession, error: updateError } = await supabase
