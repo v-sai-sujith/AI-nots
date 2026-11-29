@@ -1,6 +1,6 @@
 export type AIProvider = "gemini" | "groq";
 
-export type SessionMode = "meeting" | "chat";
+export type SessionMode = "meeting" | "chat" | "document";
 
 export type CaptureTarget = "tab" | "window" | "screen";
 
@@ -10,6 +10,7 @@ export type NoteDomain =
   | "business"
   | "tech"
   | "chat"
+  | "document"
   | "theory";
 
 export type NoteFormatPreference = "auto" | NoteDomain;

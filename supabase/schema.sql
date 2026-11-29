@@ -6,7 +6,7 @@ create extension if not exists "pgcrypto";
 create table if not exists public.tab_sessions (
   id uuid primary key default gen_random_uuid(),
   title text not null default 'Untitled Session',
-  session_type text not null default 'meeting' check (session_type in ('meeting', 'chat')),
+  session_type text not null default 'meeting' check (session_type in ('meeting', 'chat', 'document')),
   target_chat_filter text,
   status text not null default 'recording',
   final_note jsonb,
@@ -31,6 +31,11 @@ create table if not exists public.tab_logs (
 alter table public.tab_sessions
   add column if not exists target_chat_filter text,
   add column if not exists updated_at timestamptz not null default now();
+
+alter table public.tab_sessions drop constraint if exists tab_sessions_session_type_check;
+alter table public.tab_sessions
+  add constraint tab_sessions_session_type_check
+  check (session_type in ('meeting', 'chat', 'document'));
 
 alter table public.tab_logs
   add column if not exists timestamp_label text not null default '',

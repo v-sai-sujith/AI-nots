@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AppWindow,
+  BookOpen,
   CheckCircle2,
   ClipboardList,
   Download,
@@ -40,6 +41,7 @@ import type {
 const STORAGE_KEY = "tabnote_credentials_v1";
 const MEETING_CAPTURE_INTERVAL_MS = 15000;
 const CHAT_CAPTURE_INTERVAL_MS = 4000;
+const DOCUMENT_CAPTURE_INTERVAL_MS = 5000;
 
 const ENV_SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const ENV_SUPABASE_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
@@ -93,12 +95,15 @@ export default function TabNotePage() {
 
   // Data state
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [loadedSessionMode, setLoadedSessionMode] =
+    useState<SessionMode | null>(null);
   const [logs, setLogs] = useState<TabLog[]>([]);
   const [finalNote, setFinalNote] = useState<StructuredNote | null>(null);
   const [savedSessions, setSavedSessions] = useState<TabSession[]>([]);
   const [supabaseConnected, setSupabaseConnected] = useState<boolean | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
 
   // Refs for stable interval & media access
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -126,6 +131,8 @@ export default function TabNotePage() {
   const logsRef = useRef<TabLog[]>(logs);
   const maxAudioLevelInWindowRef = useRef<number>(0);
   const isCapturingInFlightRef = useRef<boolean>(false);
+  const inFlightCapturePromiseRef = useRef<Promise<void> | null>(null);
+  const hasContextMismatchRef = useRef<boolean>(false);
 
   useEffect(() => {
     credentialsRef.current = credentials;
@@ -290,6 +297,8 @@ export default function TabNotePage() {
     setAudioLevel(0);
     maxAudioLevelInWindowRef.current = 0;
     isCapturingInFlightRef.current = false;
+    inFlightCapturePromiseRef.current = null;
+    setCaptureNotice(null);
     setHasAudioTrack(false);
   }, []);
 
@@ -349,7 +358,7 @@ export default function TabNotePage() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return "";
     ctx.drawImage(video, 0, 0, width, height);
-    return canvas.toDataURL("image/jpeg", 0.75);
+    return canvas.toDataURL("image/jpeg", 0.72);
   };
 
   const flushAudioChunk = (): Promise<{
@@ -432,84 +441,116 @@ export default function TabNotePage() {
     async (isPinned: boolean) => {
       const sid = sessionIdRef.current;
       if (!sid) return;
-      if (isCapturingInFlightRef.current && !isPinned) return;
+      if (isCapturingInFlightRef.current && !isPinned) {
+        if (inFlightCapturePromiseRef.current) {
+          await inFlightCapturePromiseRef.current;
+        }
+        return;
+      }
 
       isCapturingInFlightRef.current = true;
       setIsCapturingChunk(true);
-      try {
-        const frameBase64 = await captureVideoFrame();
-        const peakAudioLevel = maxAudioLevelInWindowRef.current;
-        maxAudioLevelInWindowRef.current = 0;
 
-        const audio = isPinned
-          ? { base64: null, mime: null }
-          : await flushAudioChunk();
-
-        const nonSilentAudioBase64 = peakAudioLevel >= 2 ? audio.base64 : null;
-
-        if (!frameBase64 && !nonSilentAudioBase64) {
-          return;
-        }
-
-        const res = await fetch(`/api/sessions/${sid}/capture`, {
-          method: "POST",
-          headers: buildHeaders(),
-          body: JSON.stringify({
-            timestamp_label: formatElapsedLabel(elapsedRef.current),
-            screen_frame_base64: frameBase64,
-            audio_base64: nonSilentAudioBase64,
-            audio_mime: nonSilentAudioBase64 ? audio.mime : null,
-            audio_peak_level: peakAudioLevel,
-            session_type: sessionModeRef.current,
-            target_chat_filter:
-              sessionModeRef.current === "chat"
-                ? targetFilterRef.current.trim() || null
-                : null,
-            source_type: captureTargetRef.current,
-            is_pinned: isPinned,
-          }),
-        });
-
-        let data: {
-          skipped?: boolean;
-          reason?: string;
-          log?: TabLog | null;
-          error?: string;
-        } = {};
+      const run = (async () => {
         try {
-          data = (await res.json()) as typeof data;
-        } catch {
-          // Non-JSON response body
-        }
+          const frameBase64 = await captureVideoFrame();
+          const peakAudioLevel = maxAudioLevelInWindowRef.current;
+          maxAudioLevelInWindowRef.current = 0;
 
-        if (!res.ok) {
-          setErrorMessage(
-            data.error ||
-              `Capture failed (HTTP ${res.status}${res.statusText ? `: ${res.statusText}` : ""}).`
-          );
-          return;
-        }
+          const audio = isPinned
+            ? { base64: null, mime: null }
+            : await flushAudioChunk();
 
-        if (data.skipped) {
-          setStatusMessage(data.reason || "Skipped unrelated frame.");
-        } else if (data.log) {
-          const savedLog = data.log;
-          logsRef.current = [...logsRef.current, savedLog];
-          setLogs((prev) => [...prev, savedLog]);
-          setStatusMessage(
-            isPinned
-              ? "Pinned moment saved to Supabase Content Log."
-              : "Captured and saved content log."
-          );
+          const nonSilentAudioBase64 = peakAudioLevel >= 2 ? audio.base64 : null;
+
+          if (!frameBase64 && !nonSilentAudioBase64) {
+            return;
+          }
+
+          const res = await fetch(`/api/sessions/${sid}/capture`, {
+            method: "POST",
+            headers: buildHeaders(),
+            body: JSON.stringify({
+              timestamp_label: formatElapsedLabel(elapsedRef.current),
+              screen_frame_base64: frameBase64,
+              audio_base64: nonSilentAudioBase64,
+              audio_mime: nonSilentAudioBase64 ? audio.mime : null,
+              audio_peak_level: peakAudioLevel,
+              session_type: sessionModeRef.current,
+              target_chat_filter:
+                sessionModeRef.current === "chat" ||
+                sessionModeRef.current === "document"
+                  ? targetFilterRef.current.trim() || null
+                  : null,
+              source_type: captureTargetRef.current,
+              is_pinned: isPinned,
+            }),
+          });
+
+          let data: {
+            skipped?: boolean;
+            context_mismatch?: boolean;
+            reason?: string;
+            log?: TabLog | null;
+            error?: string;
+          } = {};
+          try {
+            data = (await res.json()) as typeof data;
+          } catch {
+            // Non-JSON response body
+          }
+
+          if (!res.ok) {
+            const errMsg =
+              data.error ||
+              `Capture failed (HTTP ${res.status}${res.statusText ? `: ${res.statusText}` : ""}).`;
+            const isTransientRateLimit =
+              res.status === 429 ||
+              res.status === 503 ||
+              /\b(429|503)\b|rate.?limit|overloaded|too many requests|service unavailable|timed?\s*out/i.test(
+                errMsg
+              );
+            if (isTransientRateLimit) {
+              setCaptureNotice("Retrying next chunk...");
+            } else {
+              setErrorMessage(errMsg);
+            }
+            return;
+          }
+
+          // Clear any transient error or retry notice once a subsequent capture succeeds
           setErrorMessage(null);
+          setCaptureNotice(null);
+
+          if (data.skipped) {
+            if (data.context_mismatch) {
+              hasContextMismatchRef.current = true;
+            }
+            const skipMsg = data.reason || "Target chat not visible in frame";
+            setStatusMessage(skipMsg);
+            setCaptureNotice(skipMsg);
+          } else if (data.log) {
+            const savedLog = data.log;
+            logsRef.current = [...logsRef.current, savedLog];
+            setLogs((prev) => [...prev, savedLog]);
+            setStatusMessage(
+              isPinned
+                ? "Pinned moment saved to Supabase Content Log."
+                : "Captured and saved content log."
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Capture failed";
+          setErrorMessage(msg);
+        } finally {
+          isCapturingInFlightRef.current = false;
+          inFlightCapturePromiseRef.current = null;
+          setIsCapturingChunk(false);
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "Capture failed";
-        setErrorMessage(msg);
-      } finally {
-        isCapturingInFlightRef.current = false;
-        setIsCapturingChunk(false);
-      }
+      })();
+
+      inFlightCapturePromiseRef.current = run;
+      await run;
     },
     [buildHeaders]
   );
@@ -587,7 +628,9 @@ export default function TabNotePage() {
         body: JSON.stringify({
           session_type: sessionMode,
           target_chat_filter:
-            sessionMode === "chat" ? targetChatFilter.trim() || null : null,
+            sessionMode === "chat" || sessionMode === "document"
+              ? targetChatFilter.trim() || null
+              : null,
         }),
       });
 
@@ -618,22 +661,23 @@ export default function TabNotePage() {
         preferCurrentTab?: boolean;
       };
 
+      const captureAudio = sessionMode !== "document";
       let displayOptions: ExtendedDisplayMediaOptions;
       if (captureTarget === "tab") {
         displayOptions = {
           video: { displaySurface: "browser" },
-          audio: true,
+          audio: captureAudio,
           preferCurrentTab: false,
         };
       } else if (captureTarget === "window") {
         displayOptions = {
           video: { displaySurface: "window" },
-          audio: true,
+          audio: captureAudio,
         };
       } else {
         displayOptions = {
           video: { displaySurface: "monitor" },
-          audio: true,
+          audio: captureAudio,
         };
       }
 
@@ -655,6 +699,8 @@ export default function TabNotePage() {
 
       setCurrentSessionId(newSession.id);
       sessionIdRef.current = newSession.id;
+      setLoadedSessionMode(sessionMode);
+      hasContextMismatchRef.current = false;
       logsRef.current = [];
       setLogs([]);
       setFinalNote(null);
@@ -693,6 +739,8 @@ export default function TabNotePage() {
       const intervalMs =
         sessionMode === "chat"
           ? CHAT_CAPTURE_INTERVAL_MS
+          : sessionMode === "document"
+          ? DOCUMENT_CAPTURE_INTERVAL_MS
           : MEETING_CAPTURE_INTERVAL_MS;
 
       captureTimerRef.current = setInterval(() => {
@@ -704,6 +752,8 @@ export default function TabNotePage() {
       setStatusMessage(
         sessionMode === "chat"
           ? "Recording active. Initial capture in 2s, then every 4 seconds for fast chat scrolling."
+          : sessionMode === "document"
+          ? "Document capture active. Capturing pages every 5 seconds."
           : "Recording active. Initial capture in 2s, then every 15 seconds."
       );
     } catch (err) {
@@ -733,17 +783,29 @@ export default function TabNotePage() {
   };
 
   const handlePinMoment = () => {
-    if (!isRecording || sessionMode !== "chat") return;
+    if (!isRecording || (sessionMode !== "chat" && sessionMode !== "document")) {
+      return;
+    }
     void sendCaptureChunk(true);
   };
 
   const summarizeSession = useCallback(
     async (sid: string) => {
+      if (loadedSessionMode && loadedSessionMode !== sessionModeRef.current) {
+        setStatusMessage(null);
+        setErrorMessage(
+          `Generating failed: Context mismatch between selected mode (${sessionModeRef.current}) and loaded session mode (${loadedSessionMode}).`
+        );
+        return;
+      }
+
       if (logsRef.current.length === 0) {
         setFinalNote(null);
         setStatusMessage(null);
         setErrorMessage(
-          "No content logs were captured in this session (0 entries). Note generation was skipped to avoid creating a blank note."
+          hasContextMismatchRef.current
+            ? "Generating failed: Context mismatch between selected mode and captured content."
+            : "Generating failed: No content logs were captured in this session (0 entries)."
         );
         return;
       }
@@ -758,6 +820,7 @@ export default function TabNotePage() {
           headers: buildHeaders(),
           body: JSON.stringify({
             noteFormat: noteFormatRef.current,
+            sessionType: sessionModeRef.current,
           }),
         });
         let data: {
@@ -771,9 +834,13 @@ export default function TabNotePage() {
         }
 
         if (!res.ok || !data.final_note) {
-          setErrorMessage(
+          const rawErr =
             data.error ||
-              `Failed to generate structured note (HTTP ${res.status}).`
+            `Context mismatch or summarization error (HTTP ${res.status}).`;
+          setErrorMessage(
+            rawErr.startsWith("Generating failed")
+              ? rawErr
+              : `Generating failed: ${rawErr}`
           );
           setStatusMessage(null);
           return;
@@ -785,23 +852,47 @@ export default function TabNotePage() {
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : "Summarization failed.";
-        setErrorMessage(msg);
+        setErrorMessage(
+          msg.startsWith("Generating failed")
+            ? msg
+            : `Generating failed: ${msg}`
+        );
         setStatusMessage(null);
       } finally {
         setIsSummarizing(false);
       }
     },
-    [buildHeaders, fetchSavedSessions]
+    [buildHeaders, fetchSavedSessions, loadedSessionMode]
   );
 
   const handleStopAndSummarize = async () => {
     const sid = sessionIdRef.current;
+
+    // Stop interval timers immediately so no new scheduled tick fires
+    if (initialCaptureTimerRef.current) {
+      clearTimeout(initialCaptureTimerRef.current);
+      initialCaptureTimerRef.current = null;
+    }
+    if (captureTimerRef.current) {
+      clearInterval(captureTimerRef.current);
+      captureTimerRef.current = null;
+    }
+    if (clockTimerRef.current) {
+      clearInterval(clockTimerRef.current);
+      clockTimerRef.current = null;
+    }
+
     setIsRecording(false);
     isRecordingRef.current = false;
     setIsPaused(false);
     isPausedRef.current = false;
 
-    // Capture one final chunk before stopping if we have an active stream
+    // Wait for any currently in-flight capture request to finish saving first
+    if (inFlightCapturePromiseRef.current) {
+      await inFlightCapturePromiseRef.current;
+    }
+
+    // Flush and capture any remaining audio/frame from the final seconds before stopping
     if (sid && streamRef.current) {
       await sendCaptureChunk(false);
     }
@@ -837,7 +928,15 @@ export default function TabNotePage() {
       }
 
       setCurrentSessionId(data.session.id);
-      setSessionMode(data.session.session_type === "chat" ? "chat" : "meeting");
+      const loadedMode: SessionMode =
+        data.session.session_type === "chat"
+          ? "chat"
+          : data.session.session_type === "document"
+          ? "document"
+          : "meeting";
+      setLoadedSessionMode(loadedMode);
+      hasContextMismatchRef.current = false;
+      setSessionMode(loadedMode);
       setTargetChatFilter(data.session.target_chat_filter || "");
       const loadedLogs = data.logs || [];
       logsRef.current = loadedLogs;
@@ -980,12 +1079,18 @@ export default function TabNotePage() {
               <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-500">
                 1. Session Mode
               </label>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 <button
                   type="button"
                   disabled={isRecording}
-                  onClick={() => setSessionMode("meeting")}
-                  className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs font-semibold transition ${
+                  onClick={() => {
+                    setSessionMode("meeting");
+                    if (noteFormat === "document") {
+                      setNoteFormat("auto");
+                      noteFormatRef.current = "auto";
+                    }
+                  }}
+                  className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left text-xs font-semibold transition ${
                     sessionMode === "meeting"
                       ? "border-sky-600 bg-sky-50 text-sky-800 ring-1 ring-sky-600"
                       : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
@@ -1003,8 +1108,14 @@ export default function TabNotePage() {
                 <button
                   type="button"
                   disabled={isRecording}
-                  onClick={() => setSessionMode("chat")}
-                  className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs font-semibold transition ${
+                  onClick={() => {
+                    setSessionMode("chat");
+                    if (noteFormat === "document") {
+                      setNoteFormat("auto");
+                      noteFormatRef.current = "auto";
+                    }
+                  }}
+                  className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left text-xs font-semibold transition ${
                     sessionMode === "chat"
                       ? "border-sky-600 bg-sky-50 text-sky-800 ring-1 ring-sky-600"
                       : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
@@ -1015,6 +1126,29 @@ export default function TabNotePage() {
                     <div>Chat Thread</div>
                     <div className="text-[10px] font-normal text-slate-500">
                       Filtered + Pin moments
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => {
+                    setSessionMode("document");
+                    setNoteFormat("document");
+                    noteFormatRef.current = "document";
+                  }}
+                  className={`flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left text-xs font-semibold transition ${
+                    sessionMode === "document"
+                      ? "border-sky-600 bg-sky-50 text-sky-800 ring-1 ring-sky-600"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  <BookOpen className="h-4 w-4 shrink-0 text-sky-600" />
+                  <div>
+                    <div>Documents / Articles</div>
+                    <div className="text-[10px] font-normal text-slate-500">
+                      Pages, PDFs &amp; slides
                     </div>
                   </div>
                 </button>
@@ -1038,6 +1172,27 @@ export default function TabNotePage() {
                 <p className="mt-1 text-[11px] text-sky-700">
                   Unrelated chats and sidebars are automatically ignored and never
                   saved.
+                </p>
+              </div>
+            )}
+
+            {/* Document / Section Focus Input */}
+            {sessionMode === "document" && (
+              <div className="mb-4 rounded-xl border border-sky-100 bg-sky-50/60 p-3">
+                <label className="mb-1.5 block text-xs font-semibold text-sky-900">
+                  Document / Section Focus (Optional)
+                </label>
+                <input
+                  type="text"
+                  disabled={isRecording}
+                  value={targetChatFilter}
+                  onChange={(e) => setTargetChatFilter(e.target.value)}
+                  placeholder='e.g. "Chapter 3" or leave blank to capture all visible pages'
+                  className="w-full rounded-lg border border-sky-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100 disabled:bg-slate-100"
+                />
+                <p className="mt-1 text-[11px] text-sky-700">
+                  Captures visible pages, PDFs, formulas, and slides every 5
+                  seconds without requiring audio.
                 </p>
               </div>
             )}
@@ -1122,7 +1277,7 @@ export default function TabNotePage() {
                     )}
                   </button>
 
-                  {sessionMode === "chat" && (
+                  {(sessionMode === "chat" || sessionMode === "document") && (
                     <button
                       type="button"
                       disabled={isCapturingChunk}
@@ -1225,12 +1380,16 @@ export default function TabNotePage() {
                 <span>Supabase Content Log</span>
               </div>
               <div className="flex items-center gap-2">
-                {isCapturingChunk && (
+                {isCapturingChunk ? (
                   <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
                     <Loader2 className="h-3 w-3 animate-spin" />
                     Capturing chunk...
                   </span>
-                )}
+                ) : captureNotice ? (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+                    {captureNotice}
+                  </span>
+                ) : null}
                 <span className="rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
                   {logs.length} {logs.length === 1 ? "entry" : "entries"}
                 </span>
@@ -1241,8 +1400,12 @@ export default function TabNotePage() {
               {logs.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-sky-200 bg-sky-50/30 p-5 text-center text-xs text-slate-500">
                   Extracted content chunks will appear here every{" "}
-                  {sessionMode === "chat" ? "4 seconds" : "15 seconds"} while
-                  capturing.
+                  {sessionMode === "chat"
+                    ? "4 seconds"
+                    : sessionMode === "document"
+                    ? "5 seconds"
+                    : "15 seconds"}{" "}
+                  while capturing.
                 </div>
               ) : (
                 logs.map((log) => (
@@ -1317,6 +1480,7 @@ export default function TabNotePage() {
                 title="Note domain format (Auto-Detect or override)"
               >
                 <option value="auto">Format: Auto-Detect</option>
+                <option value="document">Format: Academic / Reference</option>
                 <option value="chat">Format: Chat / Discussion</option>
                 <option value="math">Format: Mathematics</option>
                 <option value="physics">Format: Physics</option>
@@ -1335,20 +1499,37 @@ export default function TabNotePage() {
                   className="rounded-lg border border-sky-200 bg-sky-50/70 py-1.5 pl-8 pr-7 text-xs font-medium text-slate-700 outline-none transition focus:border-sky-500"
                 >
                   <option value="">Saved Sessions ({savedSessions.length})</option>
-                  {savedSessions.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.title} ({s.session_type})
-                    </option>
-                  ))}
+                  {savedSessions.map((s) => {
+                    const modeTag =
+                      s.session_type === "chat"
+                        ? "[Chat]"
+                        : s.session_type === "document"
+                        ? "[Doc]"
+                        : "[Meeting]";
+                    return (
+                      <option key={s.id} value={s.id}>
+                        {modeTag} {s.title}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
-              {/* Regenerate Note (for loaded/completed sessions with logs) */}
+              {/* Regenerate Note (locked to loaded session's original mode) */}
               {currentSessionId && !isRecording && (
                 <button
                   type="button"
-                  disabled={isSummarizing || logs.length === 0}
+                  disabled={
+                    isSummarizing ||
+                    logs.length === 0 ||
+                    Boolean(loadedSessionMode && loadedSessionMode !== sessionMode)
+                  }
                   onClick={() => void handleRegenerateNote()}
+                  title={
+                    loadedSessionMode && loadedSessionMode !== sessionMode
+                      ? `Locked: switch Session Mode back to "${loadedSessionMode}" to regenerate this session`
+                      : "Regenerate structured note from saved logs"
+                  }
                   className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <RefreshCw
@@ -1356,7 +1537,9 @@ export default function TabNotePage() {
                       isSummarizing ? "animate-spin" : ""
                     }`}
                   />
-                  Regenerate Note
+                  {loadedSessionMode && loadedSessionMode !== sessionMode
+                    ? `Locked (${loadedSessionMode})`
+                    : "Regenerate Note"}
                 </button>
               )}
 

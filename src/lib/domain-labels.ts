@@ -45,6 +45,13 @@ export const DOMAIN_META: Record<
     breakdownHeading: "Key Messages & Timeline",
     calloutHeading: "Links, Tasks & Decisions Mentioned",
   },
+  document: {
+    shortLabel: "Academic / Reference",
+    pdfBadge: "DOCUMENT & ARTICLE SUMMARY",
+    summaryHeading: "Executive Summary",
+    breakdownHeading: "Hierarchical Sections & Key Concepts",
+    calloutHeading: "Key Definitions, Formulas & Takeaways",
+  },
   theory: {
     shortLabel: "Theory / Lecture",
     pdfBadge: "THEORY & LECTURE NOTES",

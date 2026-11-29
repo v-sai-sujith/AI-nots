@@ -15,7 +15,11 @@ export async function POST(
     const body = (await req.json()) as CapturePayload;
 
     const sessionType: SessionMode =
-      body.session_type === "chat" ? "chat" : "meeting";
+      body.session_type === "chat"
+        ? "chat"
+        : body.session_type === "document"
+        ? "document"
+        : "meeting";
     const targetFilter = body.target_chat_filter?.trim() || null;
     const sourceType: CaptureTarget =
       body.source_type === "window" || body.source_type === "screen"
@@ -36,18 +40,39 @@ export async function POST(
       isPinned,
     });
 
+    if (extracted.context_mismatch) {
+      const mismatchReason =
+        extracted.mismatch_reason ||
+        `Captured content does not match ${sessionType} mode.`;
+      console.warn(
+        `[TabNote AI] Context mismatch skipped for session ${sessionId}: ${mismatchReason}`
+      );
+      return NextResponse.json({
+        skipped: true,
+        context_mismatch: true,
+        reason: mismatchReason,
+        log: null,
+      });
+    }
+
     const hasContent =
       Boolean(extracted.combined_summary) ||
       Boolean(extracted.visual_summary) ||
       Boolean(extracted.audio_transcript);
 
     if (!extracted.relevant || !hasContent) {
+      const skipReason =
+        sessionType === "chat"
+          ? "Target chat not visible in frame"
+          : "No meaningful content detected in this capture.";
+      if (sessionType === "chat") {
+        console.warn(
+          `[TabNote AI] Skipped chat chunk for session ${sessionId}: ${skipReason}`
+        );
+      }
       return NextResponse.json({
         skipped: true,
-        reason:
-          sessionType === "chat" && targetFilter
-            ? `Target chat "${targetFilter}" not detected in this capture.`
-            : "No meaningful content detected in this capture.",
+        reason: skipReason,
         log: null,
       });
     }

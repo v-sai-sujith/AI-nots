@@ -32,15 +32,25 @@ export async function POST(req: NextRequest) {
     };
 
     const sessionType: SessionMode =
-      body.session_type === "chat" ? "chat" : "meeting";
+      body.session_type === "chat"
+        ? "chat"
+        : body.session_type === "document"
+        ? "document"
+        : "meeting";
     const targetFilter =
-      sessionType === "chat" ? body.target_chat_filter?.trim() || null : null;
+      sessionType === "chat" || sessionType === "document"
+        ? body.target_chat_filter?.trim() || null
+        : null;
 
     const defaultTitle =
       sessionType === "chat"
         ? targetFilter
           ? `Chat: ${targetFilter}`
           : "Chat Thread Session"
+        : sessionType === "document"
+        ? targetFilter
+          ? `Doc: ${targetFilter}`
+          : "Document / Article Session"
         : "Meeting / Lecture Session";
 
     const { data, error } = await supabase

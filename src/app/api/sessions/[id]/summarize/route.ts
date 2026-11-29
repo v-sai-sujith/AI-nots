@@ -15,6 +15,7 @@ const VALID_FORMATS = new Set<NoteFormatPreference>([
   "business",
   "tech",
   "chat",
+  "document",
   "theory",
 ]);
 
@@ -28,13 +29,24 @@ export async function POST(
     const supabase = createSupabaseFromRequest(req);
 
     let noteFormat: NoteFormatPreference = "auto";
+    let requestedSessionType: SessionMode | null = null;
     try {
-      const body = (await req.json()) as { noteFormat?: string };
+      const body = (await req.json()) as {
+        noteFormat?: string;
+        sessionType?: string;
+      };
       if (
         body?.noteFormat &&
         VALID_FORMATS.has(body.noteFormat as NoteFormatPreference)
       ) {
         noteFormat = body.noteFormat as NoteFormatPreference;
+      }
+      if (
+        body?.sessionType === "meeting" ||
+        body?.sessionType === "chat" ||
+        body?.sessionType === "document"
+      ) {
+        requestedSessionType = body.sessionType;
       }
     } catch {
       // Optional JSON body; defaults to "auto"
@@ -53,6 +65,23 @@ export async function POST(
       );
     }
 
+    const sessionType: SessionMode =
+      session.session_type === "chat"
+        ? "chat"
+        : session.session_type === "document"
+        ? "document"
+        : "meeting";
+
+    if (requestedSessionType && requestedSessionType !== sessionType) {
+      return NextResponse.json(
+        {
+          error:
+            "Generating failed: Context mismatch between selected mode and captured content.",
+        },
+        { status: 422 }
+      );
+    }
+
     const { data: logs, error: logsError } = await supabase
       .from("tab_logs")
       .select("*")
@@ -67,14 +96,11 @@ export async function POST(
       return NextResponse.json(
         {
           error:
-            "No captured logs found for this session. Capture content before generating a note.",
+            "Generating failed: Context mismatch between selected mode and captured content.",
         },
-        { status: 400 }
+        { status: 422 }
       );
     }
-
-    const sessionType: SessionMode =
-      session.session_type === "chat" ? "chat" : "meeting";
 
     const finalNote = await generateStructuredNote({
       provider: config.aiProvider,
