@@ -2,7 +2,21 @@ import { NextRequest, NextResponse } from "next/server";
 import { generateStructuredNote } from "@/lib/ai";
 import { resolveRequestConfig } from "@/lib/request-config";
 import { createSupabaseFromRequest } from "@/lib/supabase";
-import type { SessionMode, TabLog } from "@/types/tabnote";
+import type {
+  NoteFormatPreference,
+  SessionMode,
+  TabLog,
+} from "@/types/tabnote";
+
+const VALID_FORMATS = new Set<NoteFormatPreference>([
+  "auto",
+  "math",
+  "physics",
+  "business",
+  "tech",
+  "chat",
+  "theory",
+]);
 
 export async function POST(
   req: NextRequest,
@@ -12,6 +26,19 @@ export async function POST(
     const { id: sessionId } = await context.params;
     const config = resolveRequestConfig(req);
     const supabase = createSupabaseFromRequest(req);
+
+    let noteFormat: NoteFormatPreference = "auto";
+    try {
+      const body = (await req.json()) as { noteFormat?: string };
+      if (
+        body?.noteFormat &&
+        VALID_FORMATS.has(body.noteFormat as NoteFormatPreference)
+      ) {
+        noteFormat = body.noteFormat as NoteFormatPreference;
+      }
+    } catch {
+      // Optional JSON body; defaults to "auto"
+    }
 
     const { data: session, error: sessionError } = await supabase
       .from("tab_sessions")
@@ -55,6 +82,7 @@ export async function POST(
       groqKey: config.groqKey,
       sessionType,
       targetChatFilter: session.target_chat_filter,
+      noteFormat,
       logs: logs as TabLog[],
     });
 
@@ -77,6 +105,7 @@ export async function POST(
     return NextResponse.json({
       session: updatedSession,
       final_note: finalNote,
+      detected_domain: finalNote.detected_domain || "theory",
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Summarization failed";

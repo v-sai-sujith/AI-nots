@@ -4,16 +4,42 @@ export type SessionMode = "meeting" | "chat";
 
 export type CaptureTarget = "tab" | "window" | "screen";
 
+export type NoteDomain =
+  | "math"
+  | "physics"
+  | "business"
+  | "tech"
+  | "chat"
+  | "theory";
+
+export type NoteFormatPreference = "auto" | NoteDomain;
+
 export interface DetailContextItem {
   topic: string;
   explanation: string;
 }
 
+export interface NoteTable {
+  title: string;
+  headers: string[];
+  rows: string[][];
+}
+
+export interface NoteCodeBlock {
+  title: string;
+  language: string;
+  code: string;
+}
+
 export interface StructuredNote {
+  detected_domain?: NoteDomain;
   title: string;
   summary: string;
   key_points: string[];
   details_and_context: DetailContextItem[];
+  tables?: NoteTable[];
+  highlighted_callouts?: string[];
+  code_blocks?: NoteCodeBlock[];
   action_items: string[];
 }
 
@@ -46,6 +72,7 @@ export interface CapturePayload {
   screen_frame_base64: string;
   audio_base64?: string | null;
   audio_mime?: string | null;
+  audio_peak_level?: number | null;
   session_type: SessionMode;
   target_chat_filter?: string | null;
   source_type?: CaptureTarget;

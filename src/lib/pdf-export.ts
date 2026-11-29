@@ -1,99 +1,380 @@
 import { jsPDF } from "jspdf";
+import { getDomainMeta } from "@/lib/domain-labels";
 import type { StructuredNote } from "@/types/tabnote";
 
-export function exportNoteToPdf(note: StructuredNote): void {
-  const doc = new jsPDF({ unit: "pt", format: "a4" });
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const pageHeight = doc.internal.pageSize.getHeight();
-  const margin = 48;
-  const maxWidth = pageWidth - margin * 2;
-  let y = 56;
+const PAGE_WIDTH_MM = 210;
+const PAGE_HEIGHT_MM = 297;
+const MARGIN_MM = 20;
+const CONTENT_WIDTH_MM = PAGE_WIDTH_MM - MARGIN_MM * 2; // strictly 170mm
+const BOTTOM_LIMIT_MM = PAGE_HEIGHT_MM - 20;
 
-  const ensureSpace = (needed: number) => {
-    if (y + needed > pageHeight - margin) {
+const UNICODE_REPLACEMENTS: Array<[RegExp, string]> = [
+  // Common leaked HTML entities
+  [/&amp;/g, "&"],
+  [/&lt;/g, "<"],
+  [/&gt;/g, ">"],
+  [/&quot;/g, '"'],
+  [/&#39;/g, "'"],
+  [/&nbsp;/g, " "],
+  [/&le;/g, "<="],
+  [/&ge;/g, ">="],
+  [/&ne;/g, "!="],
+  [/&rarr;/g, "->"],
+  // Math & logic symbols unsupported in standard PDF Helvetica
+  [/∑/g, "SUM"],
+  [/∫/g, "INT"],
+  [/∏/g, "PROD"],
+  [/√/g, "sqrt"],
+  [/≤/g, "<="],
+  [/≥/g, ">="],
+  [/≠/g, "!="],
+  [/≈/g, "~="],
+  [/≡/g, "==="],
+  [/→/g, "->"],
+  [/←/g, "<-"],
+  [/↔/g, "<->"],
+  [/⇒/g, "=>"],
+  [/±/g, "+/-"],
+  [/×/g, "x"],
+  [/÷/g, "/"],
+  [/·/g, " * "],
+  [/•/g, "- "],
+  [/☐/g, "[ ]"],
+  [/☑|✓|✔/g, "[x]"],
+  [/∞/g, "infinity"],
+  [/°/g, " deg"],
+  [/π/g, "pi"],
+  [/θ/g, "theta"],
+  [/α/g, "alpha"],
+  [/β/g, "beta"],
+  [/γ/g, "gamma"],
+  [/δ/g, "delta"],
+  [/Δ/g, "Delta"],
+  [/λ/g, "lambda"],
+  [/μ/g, "mu"],
+  [/σ/g, "sigma"],
+  [/ω/g, "omega"],
+  [/Ω/g, "Ohm"],
+  [/²/g, "^2"],
+  [/³/g, "^3"],
+  [/¹/g, "^1"],
+  [/⁰/g, "^0"],
+  [/ⁿ/g, "^n"],
+  [/₀/g, "0"],
+  [/₁/g, "1"],
+  [/₂/g, "2"],
+  [/₃/g, "3"],
+  [/₄/g, "4"],
+  [/₅/g, "5"],
+  [/₆/g, "6"],
+  [/₇/g, "7"],
+  [/₈/g, "8"],
+  [/₉/g, "9"],
+  [/—|–/g, "-"],
+  [/“|”/g, '"'],
+  [/‘|’/g, "'"],
+  [/…/g, "..."],
+];
+
+function sanitizePdfText(input: string): string {
+  let out = String(input || "");
+  for (const [pattern, replacement] of UNICODE_REPLACEMENTS) {
+    out = out.replace(pattern, replacement);
+  }
+  // Strip any remaining non-ASCII characters outside printable Latin range
+  out = out.replace(/[^\x09\x0A\x0D\x20-\x7E]/g, "");
+  return out;
+}
+
+export function exportNoteToPdf(note: StructuredNote): void {
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const domainMeta = getDomainMeta(note.detected_domain);
+  let y = 20;
+
+  const ensureSpace = (neededMm: number) => {
+    if (y + neededMm > BOTTOM_LIMIT_MM) {
       doc.addPage();
-      y = 56;
+      y = 20;
     }
   };
 
-  const addHeading = (text: string) => {
-    ensureSpace(32);
-    y += 10;
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(13);
-    doc.setTextColor(2, 132, 199); // #0284C7
-    doc.text(text, margin, y);
-    y += 18;
+  const drawDivider = () => {
+    ensureSpace(4);
+    doc.setDrawColor(186, 230, 253); // sky-200
+    doc.setLineWidth(0.4);
+    doc.line(MARGIN_MM, y, MARGIN_MM + CONTENT_WIDTH_MM, y);
+    y += 5;
   };
 
-  const addParagraph = (text: string, indent = 0) => {
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(10.5);
-    doc.setTextColor(30, 41, 59); // slate-800
-    const lines = doc.splitTextToSize(text, maxWidth - indent) as string[];
-    for (const line of lines) {
-      ensureSpace(16);
-      doc.text(line, margin + indent, y);
-      y += 15;
+  const addSectionHeader = (title: string) => {
+    ensureSpace(12);
+    y += 3;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11.5);
+    doc.setTextColor(2, 132, 199); // #0284C7
+    doc.text(sanitizePdfText(title.toUpperCase()), MARGIN_MM, y);
+    y += 2;
+    doc.setDrawColor(224, 242, 254);
+    doc.setLineWidth(0.35);
+    doc.line(MARGIN_MM, y, MARGIN_MM + CONTENT_WIDTH_MM, y);
+    y += 5;
+  };
+
+  const addWrappedParagraph = (
+    rawText: string,
+    options?: {
+      indentMm?: number;
+      fontSize?: number;
+      fontStyle?: "normal" | "bold";
+      color?: [number, number, number];
+      bottomGapMm?: number;
+    }
+  ) => {
+    const indent = options?.indentMm ?? 0;
+    const fontSize = options?.fontSize ?? 10;
+    const fontStyle = options?.fontStyle ?? "normal";
+    const color = options?.color ?? [30, 41, 59];
+    const bottomGap = options?.bottomGapMm ?? 2.5;
+    const lineHeight = fontSize * 0.44;
+    const maxW = CONTENT_WIDTH_MM - indent;
+
+    doc.setFont("helvetica", fontStyle);
+    doc.setFontSize(fontSize);
+    doc.setTextColor(color[0], color[1], color[2]);
+
+    const paragraphs = sanitizePdfText(rawText).split(/\r?\n/);
+    for (const para of paragraphs) {
+      if (!para.trim()) {
+        y += lineHeight * 0.6;
+        continue;
+      }
+      const lines = doc.splitTextToSize(para, maxW) as string[];
+      for (const line of lines) {
+        ensureSpace(lineHeight + 2);
+        doc.text(line, MARGIN_MM + indent, y);
+        y += lineHeight;
+      }
+    }
+    y += bottomGap;
+  };
+
+  const addCalloutBox = (items: string[], heading: string) => {
+    if (items.length === 0) return;
+    addSectionHeader(heading);
+
+    for (const rawItem of items) {
+      const clean = sanitizePdfText(rawItem);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(10);
+      const textWidth = CONTENT_WIDTH_MM - 10;
+      const lines = doc.splitTextToSize(`- ${clean}`, textWidth) as string[];
+      const lineHeight = 4.6;
+      const boxHeight = Math.max(10, lines.length * lineHeight + 6);
+
+      ensureSpace(boxHeight + 3);
+      // Shaded sky-100 callout background
+      doc.setFillColor(224, 242, 254);
+      doc.roundedRect(MARGIN_MM, y, CONTENT_WIDTH_MM, boxHeight, 2, 2, "F");
+      // Left sea-blue accent bar
+      doc.setFillColor(2, 132, 199);
+      doc.rect(MARGIN_MM, y, 1.8, boxHeight, "F");
+
+      doc.setTextColor(12, 74, 110);
+      let textY = y + 5;
+      for (const line of lines) {
+        doc.text(line, MARGIN_MM + 5.5, textY);
+        textY += lineHeight;
+      }
+      y += boxHeight + 3;
+    }
+  };
+
+  const addBorderedTable = (
+    title: string,
+    headers: string[],
+    rows: string[][]
+  ) => {
+    if (headers.length === 0 || rows.length === 0) return;
+
+    ensureSpace(18);
+    if (title) {
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(10.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(sanitizePdfText(title), MARGIN_MM, y);
+      y += 5;
+    }
+
+    const colCount = headers.length;
+    const colWidth = CONTENT_WIDTH_MM / colCount;
+    const cellPadX = 2.5;
+    const lineHeight = 4.2;
+
+    const renderRow = (cells: string[], isHeader: boolean) => {
+      doc.setFont("helvetica", isHeader ? "bold" : "normal");
+      doc.setFontSize(9);
+
+      const wrappedCols: string[][] = [];
+      let maxLines = 1;
+      for (let c = 0; c < colCount; c++) {
+        const val = sanitizePdfText(cells[c] || "");
+        const lines = doc.splitTextToSize(
+          val,
+          colWidth - cellPadX * 2
+        ) as string[];
+        wrappedCols.push(lines.length > 0 ? lines : [""]);
+        if (lines.length > maxLines) maxLines = lines.length;
+      }
+
+      const rowHeight = maxLines * lineHeight + 4;
+      if (y + rowHeight > BOTTOM_LIMIT_MM) {
+        doc.addPage();
+        y = 20;
+      }
+
+      if (isHeader) {
+        doc.setFillColor(224, 242, 254);
+        doc.rect(MARGIN_MM, y, CONTENT_WIDTH_MM, rowHeight, "F");
+      }
+
+      doc.setDrawColor(186, 230, 253);
+      doc.setLineWidth(0.25);
+
+      for (let c = 0; c < colCount; c++) {
+        const x = MARGIN_MM + c * colWidth;
+        doc.rect(x, y, colWidth, rowHeight, "S");
+        doc.setTextColor(isHeader ? 12 : 30, isHeader ? 74 : 41, isHeader ? 110 : 59);
+        let textY = y + 4.2;
+        for (const line of wrappedCols[c]) {
+          doc.text(line, x + cellPadX, textY);
+          textY += lineHeight;
+        }
+      }
+
+      y += rowHeight;
+    };
+
+    renderRow(headers, true);
+    for (const row of rows) {
+      renderRow(row, false);
     }
     y += 4;
   };
 
-  // Document Title
+  // 1. Domain Badge Pill at top of PDF header
+  const badgeText = sanitizePdfText(domainMeta.pdfBadge);
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(18);
-  doc.setTextColor(15, 23, 42);
-  const titleLines = doc.splitTextToSize(note.title || "TabNote AI Notes", maxWidth) as string[];
-  for (const line of titleLines) {
-    ensureSpace(24);
-    doc.text(line, margin, y);
-    y += 22;
+  doc.setFontSize(8.5);
+  const badgeWidth = Math.min(CONTENT_WIDTH_MM, doc.getTextWidth(badgeText) + 10);
+  doc.setFillColor(224, 242, 254);
+  doc.setDrawColor(125, 211, 252);
+  doc.roundedRect(MARGIN_MM, y, badgeWidth, 7, 2, 2, "FD");
+  doc.setTextColor(2, 132, 199);
+  doc.text(badgeText, MARGIN_MM + 5, y + 4.8);
+  y += 12;
+
+  // 2. Document Title
+  addWrappedParagraph(note.title || "TabNote AI Notes", {
+    fontSize: 17,
+    fontStyle: "bold",
+    color: [15, 23, 42],
+    bottomGapMm: 2,
+  });
+  drawDivider();
+
+  // 3. Domain Summary
+  addSectionHeader(domainMeta.summaryHeading);
+  addWrappedParagraph(note.summary || "No summary available.");
+
+  // 4. Tables (Physics Variables / Business Deal Terms / Comparisons)
+  if (note.tables && note.tables.length > 0) {
+    addSectionHeader(
+      note.detected_domain === "business"
+        ? "Commercial Terms & Financials"
+        : note.detected_domain === "physics"
+        ? "Variables, Constants & SI Units"
+        : "Structured Tables"
+    );
+    for (const table of note.tables) {
+      addBorderedTable(table.title, table.headers, table.rows);
+    }
   }
 
-  doc.setDrawColor(224, 242, 254);
-  doc.setLineWidth(1.5);
-  doc.line(margin, y, pageWidth - margin, y);
-  y += 16;
-
-  // Summary
-  addHeading("Summary");
-  addParagraph(note.summary || "No summary available.");
-
-  // Key Points
+  // 5. Key Points
   if (note.key_points.length > 0) {
-    addHeading("Key Points");
+    addSectionHeader("Key Points");
     for (const point of note.key_points) {
-      addParagraph(`• ${point}`, 8);
+      addWrappedParagraph(`- ${point}`, { indentMm: 2, bottomGapMm: 1.5 });
     }
   }
 
-  // Detailed Breakdown
+  // 6. Detailed Breakdown / Worked Examples / Derivations
   if (note.details_and_context.length > 0) {
-    addHeading("Detailed Breakdown");
+    addSectionHeader(domainMeta.breakdownHeading);
     for (const item of note.details_and_context) {
-      ensureSpace(24);
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(11);
-      doc.setTextColor(15, 23, 42);
-      const topicLines = doc.splitTextToSize(item.topic, maxWidth - 8) as string[];
-      for (const line of topicLines) {
-        ensureSpace(16);
-        doc.text(line, margin + 8, y);
-        y += 15;
+      addWrappedParagraph(item.topic, {
+        indentMm: 1,
+        fontSize: 10.5,
+        fontStyle: "bold",
+        color: [15, 23, 42],
+        bottomGapMm: 1,
+      });
+      addWrappedParagraph(item.explanation, {
+        indentMm: 3,
+        fontSize: 9.8,
+        bottomGapMm: 3,
+      });
+    }
+  }
+
+  // 7. Code Blocks (Tech)
+  if (note.code_blocks && note.code_blocks.length > 0) {
+    addSectionHeader("Code & Commands");
+    for (const block of note.code_blocks) {
+      if (block.title) {
+        addWrappedParagraph(`${block.title} (${block.language || "code"})`, {
+          fontSize: 9.5,
+          fontStyle: "bold",
+          color: [15, 23, 42],
+          bottomGapMm: 1.5,
+        });
       }
-      addParagraph(item.explanation, 8);
+      doc.setFont("courier", "normal");
+      doc.setFontSize(8.5);
+      const codeLines = doc.splitTextToSize(
+        sanitizePdfText(block.code),
+        CONTENT_WIDTH_MM - 8
+      ) as string[];
+      const lineH = 3.8;
+      const boxH = Math.max(8, codeLines.length * lineH + 6);
+      ensureSpace(boxH + 3);
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.roundedRect(MARGIN_MM, y, CONTENT_WIDTH_MM, boxH, 1.5, 1.5, "FD");
+      doc.setTextColor(15, 23, 42);
+      let codeY = y + 4.5;
+      for (const line of codeLines) {
+        doc.text(line, MARGIN_MM + 4, codeY);
+        codeY += lineH;
+      }
+      y += boxH + 4;
     }
   }
 
-  // Action Items
+  // 8. Highlighted Callouts (Final Answers / Key Commitments)
+  if (note.highlighted_callouts && note.highlighted_callouts.length > 0) {
+    addCalloutBox(note.highlighted_callouts, domainMeta.calloutHeading);
+  }
+
+  // 9. Action Items
   if (note.action_items.length > 0) {
-    addHeading("Action Items");
+    addSectionHeader("Action Items");
     for (const action of note.action_items) {
-      addParagraph(`☐ ${action}`, 8);
+      addWrappedParagraph(`[ ] ${action}`, { indentMm: 2, bottomGapMm: 1.5 });
     }
   }
 
-  const safeSlug = (note.title || "tabnote")
+  const safeSlug = sanitizePdfText(note.title || "tabnote")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")

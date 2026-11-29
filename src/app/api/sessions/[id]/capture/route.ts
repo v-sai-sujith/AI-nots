@@ -30,6 +30,7 @@ export async function POST(
       screenFrameBase64: body.screen_frame_base64 || "",
       audioBase64: body.audio_base64 || null,
       audioMime: body.audio_mime || "audio/webm",
+      audioPeakLevel: body.audio_peak_level ?? null,
       sessionType,
       targetChatFilter: targetFilter,
       isPinned,

@@ -25,10 +25,12 @@ import {
   Video,
 } from "lucide-react";
 import { SettingsModal } from "@/components/SettingsModal";
+import { getDomainMeta } from "@/lib/domain-labels";
 import { exportNoteToPdf } from "@/lib/pdf-export";
 import type {
   CaptureTarget,
   CredentialsConfig,
+  NoteFormatPreference,
   SessionMode,
   StructuredNote,
   TabLog,
@@ -36,7 +38,8 @@ import type {
 } from "@/types/tabnote";
 
 const STORAGE_KEY = "tabnote_credentials_v1";
-const CAPTURE_INTERVAL_MS = 15000;
+const MEETING_CAPTURE_INTERVAL_MS = 15000;
+const CHAT_CAPTURE_INTERVAL_MS = 4000;
 
 const ENV_SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const ENV_SUPABASE_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
@@ -77,6 +80,7 @@ export default function TabNotePage() {
   const [sessionMode, setSessionMode] = useState<SessionMode>("meeting");
   const [targetChatFilter, setTargetChatFilter] = useState("");
   const [captureTarget, setCaptureTarget] = useState<CaptureTarget>("tab");
+  const [noteFormat, setNoteFormat] = useState<NoteFormatPreference>("auto");
 
   // Recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -117,8 +121,10 @@ export default function TabNotePage() {
   const sessionModeRef = useRef(sessionMode);
   const targetFilterRef = useRef(targetChatFilter);
   const captureTargetRef = useRef(captureTarget);
+  const noteFormatRef = useRef<NoteFormatPreference>(noteFormat);
   const elapsedRef = useRef(elapsedSeconds);
   const logsRef = useRef<TabLog[]>(logs);
+  const maxAudioLevelInWindowRef = useRef<number>(0);
 
   useEffect(() => {
     credentialsRef.current = credentials;
@@ -147,6 +153,10 @@ export default function TabNotePage() {
   useEffect(() => {
     captureTargetRef.current = captureTarget;
   }, [captureTarget]);
+
+  useEffect(() => {
+    noteFormatRef.current = noteFormat;
+  }, [noteFormat]);
 
   useEffect(() => {
     elapsedRef.current = elapsedSeconds;
@@ -277,6 +287,7 @@ export default function TabNotePage() {
       videoRef.current.srcObject = null;
     }
     setAudioLevel(0);
+    maxAudioLevelInWindowRef.current = 0;
     setHasAudioTrack(false);
   }, []);
 
@@ -336,7 +347,7 @@ export default function TabNotePage() {
               }
             };
             mediaRecorderRef.current = nextRecorder;
-            nextRecorder.start(1000);
+            nextRecorder.start();
           } catch {
             mediaRecorderRef.current = null;
           }
@@ -349,6 +360,10 @@ export default function TabNotePage() {
 
         try {
           const blob = new Blob(chunks, { type: mimeType });
+          if (blob.size <= 2000) {
+            resolve({ base64: null, mime: null });
+            return;
+          }
           const base64 = await blobToBase64(blob);
           resolve({ base64, mime: mimeType });
         } catch {
@@ -372,11 +387,16 @@ export default function TabNotePage() {
       setIsCapturingChunk(true);
       try {
         const frameBase64 = captureVideoFrame();
+        const peakAudioLevel = maxAudioLevelInWindowRef.current;
+        maxAudioLevelInWindowRef.current = 0;
+
         const audio = isPinned
           ? { base64: null, mime: null }
           : await flushAudioChunk();
 
-        if (!frameBase64 && !audio.base64) {
+        const nonSilentAudioBase64 = peakAudioLevel >= 2 ? audio.base64 : null;
+
+        if (!frameBase64 && !nonSilentAudioBase64) {
           return;
         }
 
@@ -386,8 +406,9 @@ export default function TabNotePage() {
           body: JSON.stringify({
             timestamp_label: formatElapsedLabel(elapsedRef.current),
             screen_frame_base64: frameBase64,
-            audio_base64: audio.base64,
-            audio_mime: audio.mime,
+            audio_base64: nonSilentAudioBase64,
+            audio_mime: nonSilentAudioBase64 ? audio.mime : null,
+            audio_peak_level: peakAudioLevel,
             session_type: sessionModeRef.current,
             target_chat_filter:
               sessionModeRef.current === "chat"
@@ -470,7 +491,11 @@ export default function TabNotePage() {
           sum += dataArray[i];
         }
         const avg = sum / dataArray.length;
-        setAudioLevel(Math.min(100, Math.round((avg / 128) * 100)));
+        const level = Math.min(100, Math.round((avg / 128) * 100));
+        if (level > maxAudioLevelInWindowRef.current) {
+          maxAudioLevelInWindowRef.current = level;
+        }
+        setAudioLevel(level);
         rafRef.current = requestAnimationFrame(tick);
       };
       rafRef.current = requestAnimationFrame(tick);
@@ -492,7 +517,7 @@ export default function TabNotePage() {
         }
       };
       mediaRecorderRef.current = recorder;
-      recorder.start(1000);
+      recorder.start();
     } catch {
       mediaRecorderRef.current = null;
     }
@@ -604,14 +629,21 @@ export default function TabNotePage() {
         }
       }, 2000);
 
+      const intervalMs =
+        sessionMode === "chat"
+          ? CHAT_CAPTURE_INTERVAL_MS
+          : MEETING_CAPTURE_INTERVAL_MS;
+
       captureTimerRef.current = setInterval(() => {
         if (!isPausedRef.current && isRecordingRef.current) {
           void sendCaptureChunk(false);
         }
-      }, CAPTURE_INTERVAL_MS);
+      }, intervalMs);
 
       setStatusMessage(
-        "Recording active. Initial capture in 2s, then every 15 seconds."
+        sessionMode === "chat"
+          ? "Recording active. Initial capture in 2s, then every 4 seconds for fast chat scrolling."
+          : "Recording active. Initial capture in 2s, then every 15 seconds."
       );
     } catch (err) {
       cleanupMedia();
@@ -663,6 +695,9 @@ export default function TabNotePage() {
         const res = await fetch(`/api/sessions/${sid}/summarize`, {
           method: "POST",
           headers: buildHeaders(),
+          body: JSON.stringify({
+            noteFormat: noteFormatRef.current,
+          }),
         });
         let data: {
           final_note?: StructuredNote;
@@ -1136,8 +1171,9 @@ export default function TabNotePage() {
             <div className="max-h-72 flex-1 space-y-2.5 overflow-y-auto pr-1">
               {logs.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-sky-200 bg-sky-50/30 p-5 text-center text-xs text-slate-500">
-                  Extracted content chunks will appear here every 15 seconds
-                  while capturing.
+                  Extracted content chunks will appear here every{" "}
+                  {sessionMode === "chat" ? "4 seconds" : "15 seconds"} while
+                  capturing.
                 </div>
               ) : (
                 logs.map((log) => (
@@ -1199,6 +1235,27 @@ export default function TabNotePage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              {/* Note Format Selector */}
+              <select
+                aria-label="Note Format"
+                value={noteFormat}
+                onChange={(e) => {
+                  const val = e.target.value as NoteFormatPreference;
+                  setNoteFormat(val);
+                  noteFormatRef.current = val;
+                }}
+                className="rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 outline-none transition focus:border-sky-500"
+                title="Note domain format (Auto-Detect or override)"
+              >
+                <option value="auto">Format: Auto-Detect</option>
+                <option value="chat">Format: Chat / Discussion</option>
+                <option value="math">Format: Mathematics</option>
+                <option value="physics">Format: Physics</option>
+                <option value="business">Format: Business Deal</option>
+                <option value="tech">Format: Tech / Code</option>
+                <option value="theory">Format: Theory</option>
+              </select>
+
               {/* Saved Sessions Dropdown */}
               <div className="relative flex items-center">
                 <FolderOpen className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-sky-600" />
@@ -1281,88 +1338,188 @@ export default function TabNotePage() {
               </p>
             </div>
           ) : (
-            <div className="space-y-6">
-              {/* Title */}
-              <div>
-                <h3 className="text-xl font-bold tracking-tight text-slate-900">
-                  {finalNote.title}
-                </h3>
-              </div>
-
-              {/* Summary */}
-              <div className="rounded-xl border border-sky-100 bg-sky-50/40 p-4">
-                <h4 className="mb-1.5 text-xs font-bold uppercase tracking-wider text-sky-700">
-                  Summary
-                </h4>
-                <p className="text-sm leading-relaxed text-slate-700">
-                  {finalNote.summary}
-                </p>
-              </div>
-
-              {/* Key Points */}
-              {finalNote.key_points.length > 0 && (
-                <div>
-                  <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
-                    Key Points
-                  </h4>
-                  <ul className="space-y-2">
-                    {finalNote.key_points.map((point, idx) => (
-                      <li
-                        key={idx}
-                        className="flex items-start gap-2.5 text-sm text-slate-700"
-                      >
-                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
-                        <span>{point}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Detailed Breakdown */}
-              {finalNote.details_and_context.length > 0 && (
-                <div>
-                  <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
-                    Detailed Breakdown
-                  </h4>
-                  <div className="space-y-3">
-                    {finalNote.details_and_context.map((item, idx) => (
-                      <div
-                        key={idx}
-                        className="rounded-xl border border-slate-200 bg-white p-4"
-                      >
-                        <h5 className="text-sm font-semibold text-slate-900">
-                          {item.topic}
-                        </h5>
-                        <p className="mt-1 text-sm leading-relaxed text-slate-600">
-                          {item.explanation}
-                        </p>
-                      </div>
-                    ))}
+            (() => {
+              const domainMeta = getDomainMeta(finalNote.detected_domain);
+              return (
+                <div className="space-y-6">
+                  {/* Domain Badge & Title */}
+                  <div>
+                    <span className="mb-2 inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-bold tracking-wide text-sky-700">
+                      {domainMeta.pdfBadge}
+                    </span>
+                    <h3 className="text-xl font-bold tracking-tight text-slate-900">
+                      {finalNote.title}
+                    </h3>
                   </div>
-                </div>
-              )}
 
-              {/* Action Items */}
-              {finalNote.action_items.length > 0 && (
-                <div>
-                  <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
-                    Action Items
-                  </h4>
-                  <ul className="space-y-2 rounded-xl border border-sky-100 bg-sky-50/30 p-4">
-                    {finalNote.action_items.map((action, idx) => (
-                      <li
-                        key={idx}
-                        className="flex items-start gap-2.5 text-sm text-slate-800"
-                      >
-                        <span className="mt-1 h-3.5 w-3.5 shrink-0 rounded-sm border-2 border-sky-600" />
-                        <span>{action}</span>
-                      </li>
-                    ))}
-                  </ul>
+                  {/* Summary */}
+                  <div className="rounded-xl border border-sky-100 bg-sky-50/40 p-4">
+                    <h4 className="mb-1.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                      {domainMeta.summaryHeading}
+                    </h4>
+                    <p className="whitespace-pre-line text-sm leading-relaxed text-slate-700">
+                      {finalNote.summary}
+                    </p>
+                  </div>
+
+                  {/* Domain Tables (Variables & SI Units / Commercial Terms / Comparisons) */}
+                  {finalNote.tables && finalNote.tables.length > 0 && (
+                    <div className="space-y-4">
+                      {finalNote.tables.map((table, tIdx) => (
+                        <div key={tIdx}>
+                          {table.title && (
+                            <h4 className="mb-2 text-xs font-bold uppercase tracking-wider text-sky-700">
+                              {table.title}
+                            </h4>
+                          )}
+                          <div className="overflow-x-auto rounded-xl border border-sky-200">
+                            <table className="w-full border-collapse text-left text-xs">
+                              <thead>
+                                <tr className="border-b border-sky-200 bg-sky-50">
+                                  {table.headers.map((header, hIdx) => (
+                                    <th
+                                      key={hIdx}
+                                      className="px-3 py-2 font-semibold text-sky-900"
+                                    >
+                                      {header}
+                                    </th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-sky-100 bg-white">
+                                {table.rows.map((row, rIdx) => (
+                                  <tr key={rIdx} className="hover:bg-sky-50/30">
+                                    {table.headers.map((_, cIdx) => (
+                                      <td
+                                        key={cIdx}
+                                        className="px-3 py-2 align-top text-slate-700"
+                                      >
+                                        {row[cIdx] || ""}
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Key Points */}
+                  {finalNote.key_points.length > 0 && (
+                    <div>
+                      <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                        Key Points
+                      </h4>
+                      <ul className="space-y-2">
+                        {finalNote.key_points.map((point, idx) => (
+                          <li
+                            key={idx}
+                            className="flex items-start gap-2.5 text-sm text-slate-700"
+                          >
+                            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
+                            <span>{point}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Detailed Breakdown / Worked Examples */}
+                  {finalNote.details_and_context.length > 0 && (
+                    <div>
+                      <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                        {domainMeta.breakdownHeading}
+                      </h4>
+                      <div className="space-y-3">
+                        {finalNote.details_and_context.map((item, idx) => (
+                          <div
+                            key={idx}
+                            className="rounded-xl border border-slate-200 bg-white p-4"
+                          >
+                            <h5 className="text-sm font-semibold text-slate-900">
+                              {item.topic}
+                            </h5>
+                            <p className="mt-1 whitespace-pre-line text-sm leading-relaxed text-slate-600">
+                              {item.explanation}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Code Blocks (Tech) */}
+                  {finalNote.code_blocks && finalNote.code_blocks.length > 0 && (
+                    <div className="space-y-3">
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-sky-700">
+                        Code &amp; Commands
+                      </h4>
+                      {finalNote.code_blocks.map((block, idx) => (
+                        <div
+                          key={idx}
+                          className="overflow-hidden rounded-xl border border-slate-200 bg-slate-950 text-slate-100"
+                        >
+                          {block.title && (
+                            <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-sky-300">
+                              <span>{block.title}</span>
+                              <span className="font-mono text-[10px] uppercase text-slate-400">
+                                {block.language}
+                              </span>
+                            </div>
+                          )}
+                          <pre className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed">
+                            <code>{block.code}</code>
+                          </pre>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Highlighted Callouts (Final Answers / Key Decisions) */}
+                  {finalNote.highlighted_callouts &&
+                    finalNote.highlighted_callouts.length > 0 && (
+                      <div>
+                        <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                          {domainMeta.calloutHeading}
+                        </h4>
+                        <div className="space-y-2">
+                          {finalNote.highlighted_callouts.map((callout, idx) => (
+                            <div
+                              key={idx}
+                              className="rounded-r-xl border border-sky-200 border-l-4 border-l-sky-600 bg-sky-50/70 px-4 py-3 text-sm font-medium text-sky-950"
+                            >
+                              {callout}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                  {/* Action Items */}
+                  {finalNote.action_items.length > 0 && (
+                    <div>
+                      <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                        Action Items
+                      </h4>
+                      <ul className="space-y-2 rounded-xl border border-sky-100 bg-sky-50/30 p-4">
+                        {finalNote.action_items.map((action, idx) => (
+                          <li
+                            key={idx}
+                            className="flex items-start gap-2.5 text-sm text-slate-800"
+                          >
+                            <span className="mt-1 h-3.5 w-3.5 shrink-0 rounded-sm border-2 border-sky-600" />
+                            <span>{action}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()
           )}
         </section>
       </main>
