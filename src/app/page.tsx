@@ -125,6 +125,7 @@ export default function TabNotePage() {
   const elapsedRef = useRef(elapsedSeconds);
   const logsRef = useRef<TabLog[]>(logs);
   const maxAudioLevelInWindowRef = useRef<number>(0);
+  const isCapturingInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     credentialsRef.current = credentials;
@@ -288,6 +289,7 @@ export default function TabNotePage() {
     }
     setAudioLevel(0);
     maxAudioLevelInWindowRef.current = 0;
+    isCapturingInFlightRef.current = false;
     setHasAudioTrack(false);
   }, []);
 
@@ -295,11 +297,46 @@ export default function TabNotePage() {
     return () => cleanupMedia();
   }, [cleanupMedia]);
 
-  const captureVideoFrame = (): string => {
+  const waitForVideoReady = async (
+    video: HTMLVideoElement,
+    timeoutMs = 3000
+  ): Promise<boolean> => {
+    if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+      return true;
+    }
+
+    try {
+      await video.play();
+    } catch {
+      // Ignore autoplay promise rejection if stream not ready yet
+    }
+
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0
+      ) {
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    return (
+      video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0
+    );
+  };
+
+  const captureVideoFrame = async (): Promise<string> => {
     const video = videoRef.current;
-    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+    if (!video) return "";
+
+    const ready = await waitForVideoReady(video, 2000);
+    if (!ready || video.videoWidth === 0 || video.videoHeight === 0) {
       return "";
     }
+
     const maxWidth = 1280;
     const scale =
       video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
@@ -326,6 +363,18 @@ export default function TabNotePage() {
         resolve({ base64: null, mime: null });
         return;
       }
+
+      let settled = false;
+      const finish = (val: { base64: string | null; mime: string | null }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(safetyTimer);
+        resolve(val);
+      };
+
+      const safetyTimer = setTimeout(() => {
+        finish({ base64: null, mime: null });
+      }, 2000);
 
       const mimeType = recorder.mimeType || "audio/webm";
       recorder.onstop = async () => {
@@ -354,27 +403,27 @@ export default function TabNotePage() {
         }
 
         if (chunks.length === 0) {
-          resolve({ base64: null, mime: null });
+          finish({ base64: null, mime: null });
           return;
         }
 
         try {
           const blob = new Blob(chunks, { type: mimeType });
           if (blob.size <= 2000) {
-            resolve({ base64: null, mime: null });
+            finish({ base64: null, mime: null });
             return;
           }
           const base64 = await blobToBase64(blob);
-          resolve({ base64, mime: mimeType });
+          finish({ base64, mime: mimeType });
         } catch {
-          resolve({ base64: null, mime: null });
+          finish({ base64: null, mime: null });
         }
       };
 
       try {
         recorder.stop();
       } catch {
-        resolve({ base64: null, mime: null });
+        finish({ base64: null, mime: null });
       }
     });
   };
@@ -383,10 +432,12 @@ export default function TabNotePage() {
     async (isPinned: boolean) => {
       const sid = sessionIdRef.current;
       if (!sid) return;
+      if (isCapturingInFlightRef.current && !isPinned) return;
 
+      isCapturingInFlightRef.current = true;
       setIsCapturingChunk(true);
       try {
-        const frameBase64 = captureVideoFrame();
+        const frameBase64 = await captureVideoFrame();
         const peakAudioLevel = maxAudioLevelInWindowRef.current;
         maxAudioLevelInWindowRef.current = 0;
 
@@ -456,6 +507,7 @@ export default function TabNotePage() {
         const msg = err instanceof Error ? err.message : "Capture failed";
         setErrorMessage(msg);
       } finally {
+        isCapturingInFlightRef.current = false;
         setIsCapturingChunk(false);
       }
     },
@@ -589,7 +641,16 @@ export default function TabNotePage() {
       streamRef.current = stream;
 
       if (videoRef.current) {
-        videoRef.current.srcObject = stream;
+        const video = videoRef.current;
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        try {
+          await video.play();
+        } catch {
+          // Will retry in waitForVideoReady
+        }
+        await waitForVideoReady(video, 3000);
       }
 
       setCurrentSessionId(newSession.id);
@@ -1158,14 +1219,22 @@ export default function TabNotePage() {
 
           {/* Real-time Supabase Content Log */}
           <div className="flex flex-1 flex-col rounded-2xl border border-sky-100 bg-white p-4 shadow-xs">
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-600">
                 <Activity className="h-4 w-4 text-sky-600" />
                 <span>Supabase Content Log</span>
               </div>
-              <span className="rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
-                {logs.length} {logs.length === 1 ? "entry" : "entries"}
-              </span>
+              <div className="flex items-center gap-2">
+                {isCapturingChunk && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Capturing chunk...
+                  </span>
+                )}
+                <span className="rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
+                  {logs.length} {logs.length === 1 ? "entry" : "entries"}
+                </span>
+              </div>
             </div>
 
             <div className="max-h-72 flex-1 space-y-2.5 overflow-y-auto pr-1">
