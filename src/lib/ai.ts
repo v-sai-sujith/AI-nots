@@ -1,5 +1,5 @@
+import { extractText } from "unpdf";
 import type {
-  AIProvider,
   NoteDomain,
   NoteFormatPreference,
   SessionMode,
@@ -21,8 +21,6 @@ export interface ExtractedChunk {
 }
 
 interface AnalyzeChunkParams {
-  provider: AIProvider;
-  geminiKey: string;
   groqKey: string;
   screenFrameBase64: string;
   audioBase64?: string | null;
@@ -31,11 +29,10 @@ interface AnalyzeChunkParams {
   sessionType: SessionMode;
   targetChatFilter?: string | null;
   isPinned?: boolean;
+  retryOn429?: boolean;
 }
 
 interface SummarizeSessionParams {
-  provider: AIProvider;
-  geminiKey: string;
   groqKey: string;
   sessionType: SessionMode;
   targetChatFilter?: string | null;
@@ -43,25 +40,20 @@ interface SummarizeSessionParams {
   logs: TabLog[];
 }
 
-const GEMINI_FALLBACK_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-3.8-flash",
-  "gemini-3.5-flash",
-  "gemini-3.5-flash-lite",
+const GROQ_VISION_MODELS = [
+  "meta-llama/llama-4-scout-17b-16e-instruct",
 ] as const;
 
 const GROQ_CHAT_MODELS = [
   "openai/gpt-oss-120b",
   "openai/gpt-oss-20b",
+  "qwen/qwen3.8-27b",
 ] as const;
 
-const GROQ_VISION_MODELS = [
-  "meta-llama/llama-4-scout-17b-16e-instruct",
-  "meta-llama/llama-4-maverick-17b-128e-instruct",
-] as const;
-
-const RETRY_DELAYS_MS = [1000, 2500] as const;
 const AI_FETCH_TIMEOUT_MS = 6000;
+const CHAT_DOC_VISION_TIMEOUT_MS = 20000;
+const SYNTHESIS_TIMEOUT_MS = 25000;
+const MAX_PDF_CHUNK_CHARS = 12000; // ~3,000 tokens (< 4,500 tokens per chunk)
 
 const SILENT_WHISPER_PHRASES = new Set([
   "thank you",
@@ -118,6 +110,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseRetryAfterMs(res: Response, fallbackMs = 1500): number {
+  const header = res.headers.get("retry-after");
+  if (!header) return fallbackMs;
+  const seconds = Number(header);
+  if (!Number.isNaN(seconds) && seconds > 0) {
+    return Math.min(8000, Math.max(500, Math.round(seconds * 1000)));
+  }
+  return fallbackMs;
+}
+
 function stripDataUrlPrefix(base64OrDataUrl: string): string {
   const idx = base64OrDataUrl.indexOf(",");
   return idx !== -1 ? base64OrDataUrl.slice(idx + 1) : base64OrDataUrl;
@@ -145,70 +147,80 @@ function parseJsonSafe<T>(rawText: string, fallback: T): T {
   }
 }
 
-interface GeminiCallOptions {
-  geminiKey: string;
-  groqKey?: string;
-  parts: Array<Record<string, unknown>>;
-  temperature?: number;
-  groqFallbackPrompt?: string;
-  groqImageBase64?: string;
-  groqAudioBase64?: string | null;
-  groqAudioMime?: string | null;
-  groqAudioPeakLevel?: number | null;
-}
-
 async function callGroqVisionCompletion(
   apiKey: string,
   prompt: string,
   imageBase64: string,
   temperature = 0.2,
-  fastSingleModel = false,
-  timeoutMs = AI_FETCH_TIMEOUT_MS
+  timeoutMs = AI_FETCH_TIMEOUT_MS,
+  retryOn429 = false
 ): Promise<string> {
   const dataUrl = toJpegDataUrl(imageBase64);
   let lastError: Error | null = null;
-  const models = fastSingleModel
-    ? [GROQ_VISION_MODELS[0]]
-    : [...GROQ_VISION_MODELS];
+  let lastRetryAfterMs = 1500;
+  let saw429 = false;
 
-  for (const model of models) {
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature,
-        response_format: { type: "json_object" },
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: prompt },
+  const attemptModels = async () => {
+    for (const model of GROQ_VISION_MODELS) {
+      const res = await fetch(
+        "https://api.groq.com/openai/v1/chat/completions",
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            temperature,
+            response_format: { type: "json_object" },
+            messages: [
               {
-                type: "image_url",
-                image_url: { url: dataUrl },
+                role: "user",
+                content: [
+                  { type: "text", text: prompt },
+                  {
+                    type: "image_url",
+                    image_url: { url: dataUrl },
+                  },
+                ],
               },
             ],
-          },
-        ],
-      }),
-    });
+          }),
+        }
+      );
 
-    if (res.ok) {
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      return data.choices?.[0]?.message?.content || "{}";
+      if (res.ok) {
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        return data.choices?.[0]?.message?.content || "{}";
+      }
+
+      if (res.status === 429) {
+        saw429 = true;
+        lastRetryAfterMs = parseRetryAfterMs(res);
+      }
+
+      const errText = await res.text();
+      const msg = `Groq vision (${model}) error (${res.status}): ${errText.slice(
+        0,
+        200
+      )}`;
+      console.warn(`[TabNote AI] ${msg}`);
+      lastError = new Error(msg);
     }
+    return null;
+  };
 
-    const errText = await res.text();
-    const msg = `Groq vision (${model}) error (${res.status}): ${errText.slice(0, 200)}`;
-    console.warn(`[TabNote AI] ${msg}`);
-    lastError = new Error(msg);
+  const firstPass = await attemptModels();
+  if (firstPass !== null) return firstPass;
+
+  if (retryOn429 && saw429) {
+    await sleep(lastRetryAfterMs);
+    const secondPass = await attemptModels();
+    if (secondPass !== null) return secondPass;
   }
 
   throw lastError || new Error("Groq vision extraction failed.");
@@ -218,34 +230,63 @@ async function callGroqChatCompletion(
   apiKey: string,
   prompt: string,
   temperature = 0.2,
-  timeoutMs = AI_FETCH_TIMEOUT_MS
+  timeoutMs = SYNTHESIS_TIMEOUT_MS,
+  retryOn429 = true
 ): Promise<string> {
   let lastError: Error | null = null;
-  for (const model of GROQ_CHAT_MODELS) {
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature,
-        response_format: { type: "json_object" },
-        messages: [{ role: "user", content: prompt }],
-      }),
-    });
+  let lastRetryAfterMs = 1500;
+  let saw429 = false;
 
-    if (res.ok) {
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      return data.choices?.[0]?.message?.content || "{}";
+  const attemptModels = async () => {
+    for (const model of GROQ_CHAT_MODELS) {
+      const res = await fetch(
+        "https://api.groq.com/openai/v1/chat/completions",
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            temperature,
+            response_format: { type: "json_object" },
+            messages: [{ role: "user", content: prompt }],
+          }),
+        }
+      );
+
+      if (res.ok) {
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        return data.choices?.[0]?.message?.content || "{}";
+      }
+
+      if (res.status === 429) {
+        saw429 = true;
+        lastRetryAfterMs = parseRetryAfterMs(res);
+      }
+
+      const errText = await res.text();
+      const msg = `Groq (${model}) error (${res.status}): ${errText.slice(
+        0,
+        200
+      )}`;
+      console.warn(`[TabNote AI] ${msg}`);
+      lastError = new Error(msg);
     }
+    return null;
+  };
 
-    const errText = await res.text();
-    lastError = new Error(`Groq (${model}) error (${res.status}): ${errText}`);
+  const firstPass = await attemptModels();
+  if (firstPass !== null) return firstPass;
+
+  if (retryOn429 && saw429) {
+    await sleep(lastRetryAfterMs);
+    const secondPass = await attemptModels();
+    if (secondPass !== null) return secondPass;
   }
 
   throw lastError || new Error("Groq chat completion failed.");
@@ -267,7 +308,6 @@ async function transcribeWithGroqWhisper(
 
   const cleanBase64 = stripDataUrlPrefix(audioBase64);
   const buffer = Buffer.from(cleanBase64, "base64");
-  // Ignore near-empty/silent compressed webm containers or broken headers
   if (buffer.byteLength <= 2000) {
     return "";
   }
@@ -282,7 +322,6 @@ async function transcribeWithGroqWhisper(
   formData.append("file", blob, `chunk.${ext}`);
   formData.append("model", "whisper-large-v3-turbo");
   formData.append("response_format", "json");
-  // Keep language auto-detection enabled (do NOT force language="en")
   formData.append(
     "prompt",
     "Mathematics and science lecture in English, Telugu, or Hindi: binomial distribution, mean mu, variance, probability, nCx, p^x, q^(n-x), derivations, equations."
@@ -308,145 +347,6 @@ async function transcribeWithGroqWhisper(
     return "";
   }
   return rawText;
-}
-
-/**
- * Calls Google Gemini with up to 2 exponential-backoff retries (1s, 2.5s) on HTTP 429/503,
- * cascades across gemini-3.8-flash -> gemini-3.5-flash -> gemini-3.5-flash-lite,
- * and falls back to Groq (vision models when an image is present, or openai/gpt-oss-20b for text)
- * if a Groq key is configured.
- */
-export async function callGeminiWithFallback(
-  options: GeminiCallOptions
-): Promise<{ text: string; usedProvider: AIProvider; usedModel: string }> {
-  const { geminiKey, groqKey, parts, temperature = 0.2 } = options;
-  let lastError: Error | null = null;
-
-  if (geminiKey) {
-    for (const model of GEMINI_FALLBACK_MODELS) {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-        geminiKey
-      )}`;
-
-      for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
-        try {
-          const res = await fetch(endpoint, {
-            method: "POST",
-            signal: AbortSignal.timeout(AI_FETCH_TIMEOUT_MS),
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{ role: "user", parts }],
-              generationConfig: {
-                responseMimeType: "application/json",
-                temperature,
-              },
-            }),
-          });
-
-          if (res.ok) {
-            const data = (await res.json()) as {
-              candidates?: Array<{
-                content?: { parts?: Array<{ text?: string }> };
-              }>;
-            };
-            const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-            return { text, usedProvider: "gemini", usedModel: model };
-          }
-
-          const errText = await res.text();
-          lastError = new Error(
-            `Gemini (${model}) HTTP ${res.status}: ${errText}`
-          );
-
-          const isRetryable = res.status === 429 || res.status === 503;
-          if (isRetryable && attempt < RETRY_DELAYS_MS.length) {
-            await sleep(RETRY_DELAYS_MS[attempt]);
-            continue;
-          }
-
-          break;
-        } catch (err) {
-          lastError =
-            err instanceof Error ? err : new Error("Network error calling Gemini");
-          if (attempt < RETRY_DELAYS_MS.length) {
-            await sleep(RETRY_DELAYS_MS[attempt]);
-            continue;
-          }
-        }
-      }
-    }
-  }
-
-  if (groqKey && options.groqFallbackPrompt) {
-    let transcript = "";
-    if (options.groqAudioBase64) {
-      try {
-        transcript = await transcribeWithGroqWhisper(
-          groqKey,
-          options.groqAudioBase64,
-          options.groqAudioMime || "audio/webm",
-          options.groqAudioPeakLevel
-        );
-      } catch {
-        // Do not drop visual frame extraction if Whisper fails on a short/noisy audio chunk
-        transcript = "";
-      }
-    }
-
-    const userContent = transcript
-      ? `${options.groqFallbackPrompt}\n\nSpoken audio transcript (only include if non-empty):\n${transcript}`
-      : options.groqFallbackPrompt;
-
-    if (options.groqImageBase64) {
-      try {
-        const text = await callGroqVisionCompletion(
-          groqKey,
-          userContent,
-          options.groqImageBase64,
-          temperature
-        );
-        return {
-          text,
-          usedProvider: "groq",
-          usedModel: GROQ_VISION_MODELS[0],
-        };
-      } catch (visionErr) {
-        if (!transcript) {
-          throw visionErr;
-        }
-        // Vision failed, but audio transcript was captured — preserve it
-        try {
-          const text = await callGroqChatCompletion(
-            groqKey,
-            userContent,
-            temperature
-          );
-          return { text, usedProvider: "groq", usedModel: "openai/gpt-oss-20b" };
-        } catch {
-          return {
-            text: JSON.stringify({
-              relevant: true,
-              visual_summary: "",
-              audio_transcript: transcript,
-              combined_summary: transcript,
-            }),
-            usedProvider: "groq",
-            usedModel: "whisper-large-v3-turbo",
-          };
-        }
-      }
-    }
-
-    const text = await callGroqChatCompletion(groqKey, userContent, temperature);
-    return { text, usedProvider: "groq", usedModel: "openai/gpt-oss-20b" };
-  }
-
-  throw (
-    lastError ||
-    new Error(
-      "Missing Google Gemini API key (and no Groq fallback key configured)."
-    )
-  );
 }
 
 function buildCaptureSystemPrompt(
@@ -523,7 +423,12 @@ function buildCaptureSystemPrompt(
 
 function normalizeDetectedContext(raw?: string): DetectedContext {
   const val = (raw || "").trim().toLowerCase();
-  if (val === "meeting" || val === "chat" || val === "document" || val === "other") {
+  if (
+    val === "meeting" ||
+    val === "chat" ||
+    val === "document" ||
+    val === "other"
+  ) {
     return val;
   }
   return "other";
@@ -533,7 +438,11 @@ function sanitizeExtractedChunk(
   parsed: Partial<ExtractedChunk>,
   fallbackAudioTranscript = ""
 ): ExtractedChunk {
-  const rawAudio = (parsed.audio_transcript || fallbackAudioTranscript || "").trim();
+  const rawAudio = (
+    parsed.audio_transcript ||
+    fallbackAudioTranscript ||
+    ""
+  ).trim();
   const cleanAudio = isSilentWhisperHallucination(rawAudio) ? "" : rawAudio;
 
   return {
@@ -542,27 +451,6 @@ function sanitizeExtractedChunk(
     audio_transcript: cleanAudio,
     combined_summary: (parsed.combined_summary || "").trim(),
     detected_context: normalizeDetectedContext(parsed.detected_context),
-  };
-}
-
-function applyContextIsolation(
-  chunk: ExtractedChunk,
-  sessionType: SessionMode
-): ExtractedChunk {
-  const detected = normalizeDetectedContext(chunk.detected_context);
-  if (detected !== sessionType && detected !== "other") {
-    return {
-      ...chunk,
-      relevant: false,
-      detected_context: detected,
-      context_mismatch: true,
-      mismatch_reason: `Captured content belongs to ${detected}, not ${sessionType}`,
-    };
-  }
-  return {
-    ...chunk,
-    detected_context: detected,
-    context_mismatch: false,
   };
 }
 
@@ -578,12 +466,14 @@ function enforceChatRelevance(
     return chunk;
   }
 
-  // Always save pinned moments when any content was extracted
   if (isPinned) {
     return {
       ...chunk,
       relevant: true,
-      combined_summary: chunk.combined_summary || chunk.visual_summary || chunk.audio_transcript,
+      combined_summary:
+        chunk.combined_summary ||
+        chunk.visual_summary ||
+        chunk.audio_transcript,
     };
   }
 
@@ -597,7 +487,8 @@ function enforceChatRelevance(
       };
     }
 
-    const haystack = `${chunk.visual_summary} ${chunk.combined_summary} ${chunk.audio_transcript}`.toLowerCase();
+    const haystack =
+      `${chunk.visual_summary} ${chunk.combined_summary} ${chunk.audio_transcript}`.toLowerCase();
     const filterTokens = filter
       .split(/\s+/)
       .map((t) => t.replace(/^[@~#]+/, "").trim())
@@ -631,51 +522,38 @@ function enforceDocumentRelevance(
       ...chunk,
       relevant: hasAnyText ? true : chunk.relevant,
       combined_summary:
-        chunk.combined_summary || chunk.visual_summary || chunk.audio_transcript,
+        chunk.combined_summary ||
+        chunk.visual_summary ||
+        chunk.audio_transcript,
     };
   }
   return chunk;
 }
 
-async function callGeminiSingleAttempt(
-  geminiKey: string,
-  parts: Array<Record<string, unknown>>,
-  temperature = 0.2,
-  model = "gemini-3.8-flash",
-  timeoutMs = AI_FETCH_TIMEOUT_MS
-): Promise<string> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-    geminiKey
-  )}`;
-
-  const res = await fetch(endpoint, {
-    method: "POST",
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts }],
-      generationConfig: {
-        responseMimeType: "application/json",
-        temperature,
-      },
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini (${model}) HTTP ${res.status}: ${errText}`);
+function applyContextIsolation(
+  chunk: ExtractedChunk,
+  sessionType: SessionMode
+): ExtractedChunk {
+  const detected = normalizeDetectedContext(chunk.detected_context);
+  if (detected !== sessionType && detected !== "other") {
+    return {
+      ...chunk,
+      relevant: false,
+      detected_context: detected,
+      context_mismatch: true,
+      mismatch_reason: `Captured content belongs to ${detected}, not ${sessionType}`,
+    };
   }
-
-  const data = (await res.json()) as {
-    candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
-    }>;
+  return {
+    ...chunk,
+    detected_context: detected,
+    context_mismatch: false,
   };
-  return data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
 }
 
 async function runGroqParallelCapture(params: {
   groqKey: string;
+  sessionType: SessionMode;
   systemPrompt: string;
   screenFrameBase64: string;
   hasAudio: boolean;
@@ -683,6 +561,7 @@ async function runGroqParallelCapture(params: {
   audioMime?: string | null;
   audioPeakLevel?: number | null;
   visionTimeoutMs?: number;
+  retryOn429?: boolean;
 }): Promise<ExtractedChunk> {
   const visionPromise = params.screenFrameBase64
     ? callGroqVisionCompletion(
@@ -690,8 +569,8 @@ async function runGroqParallelCapture(params: {
         params.systemPrompt,
         params.screenFrameBase64,
         0.2,
-        false,
-        params.visionTimeoutMs ?? AI_FETCH_TIMEOUT_MS
+        params.visionTimeoutMs ?? AI_FETCH_TIMEOUT_MS,
+        Boolean(params.retryOn429)
       )
     : Promise.resolve("");
 
@@ -725,12 +604,12 @@ async function runGroqParallelCapture(params: {
         visual_summary: cleaned.visual_summary,
         audio_transcript: audioTranscript,
         combined_summary: cleaned.combined_summary || audioTranscript,
+        detected_context: cleaned.detected_context,
       };
     }
     return cleaned;
   }
 
-  // If vision failed or wasn't provided, preserve audio transcript so zero entries are lost
   const visionErrorReason =
     visionSettled.status === "rejected"
       ? (visionSettled.reason instanceof Error
@@ -751,6 +630,8 @@ async function runGroqParallelCapture(params: {
       visual_summary: "",
       audio_transcript: audioTranscript,
       combined_summary: audioTranscript,
+      detected_context:
+        params.sessionType === "meeting" ? "meeting" : "other",
       ...(visionErrorReason ? { vision_debug: visionErrorReason } : {}),
     };
   }
@@ -772,12 +653,17 @@ async function runGroqParallelCapture(params: {
     visual_summary: "",
     audio_transcript: "",
     combined_summary: "",
+    detected_context: "other",
   };
 }
 
 export async function analyzeCaptureChunk(
   params: AnalyzeChunkParams
 ): Promise<ExtractedChunk> {
+  if (!params.groqKey) {
+    throw new Error("Missing Groq API key (GROQ_API_KEY).");
+  }
+
   const systemPrompt = buildCaptureSystemPrompt(
     params.sessionType,
     params.targetChatFilter,
@@ -796,220 +682,61 @@ export async function analyzeCaptureChunk(
       visual_summary: "",
       audio_transcript: "",
       combined_summary: "",
+      detected_context: "other",
     };
   }
 
-  if (!params.groqKey && !params.geminiKey) {
-    throw new Error(
-      `Missing ${params.provider === "groq" ? "Groq" : "Google Gemini"} API key.`
-    );
-  }
-
   if (params.sessionType === "chat") {
-    const CHAT_VISION_TIMEOUT_MS = 20000;
-    let groqErrorReason = "";
-
-    if (params.groqKey) {
-      try {
-        const groqResult = await runGroqParallelCapture({
-          groqKey: params.groqKey,
-          systemPrompt,
-          screenFrameBase64: params.screenFrameBase64,
-          hasAudio,
-          audioBase64: params.audioBase64,
-          audioMime: params.audioMime,
-          audioPeakLevel: params.audioPeakLevel,
-          visionTimeoutMs: CHAT_VISION_TIMEOUT_MS,
-        });
-
-        // If audio was empty AND Groq Vision returned empty visual_summary, fall back to Gemini 2.5 Flash
-        if (
-          groqResult.audio_transcript ||
-          groqResult.visual_summary ||
-          !params.screenFrameBase64
-        ) {
-          return applyContextIsolation(
-            enforceChatRelevance(
-              groqResult,
-              params.targetChatFilter,
-              params.isPinned
-            ),
-            "chat"
-          );
-        }
-        groqErrorReason =
-          groqResult.vision_debug ||
-          "Groq Vision returned an empty visual_summary for this chat frame.";
-        console.warn(`[TabNote AI] Chat mode fallback: ${groqErrorReason}`);
-      } catch (groqErr) {
-        groqErrorReason =
-          groqErr instanceof Error ? groqErr.message : String(groqErr);
-        console.warn(
-          `[TabNote AI] Chat mode Groq Vision failed, falling back to gemini-2.5-flash: ${groqErrorReason}`
-        );
-      }
-    }
-
-    if (!params.geminiKey) {
-      throw new Error(
-        groqErrorReason ||
-          "Chat vision failed and no Google Gemini API key is configured for fallback."
-      );
-    }
-
-    const chatParts: Array<Record<string, unknown>> = [{ text: systemPrompt }];
-    if (params.screenFrameBase64) {
-      chatParts.push({
-        inline_data: {
-          mime_type: "image/jpeg",
-          data: stripDataUrlPrefix(params.screenFrameBase64),
-        },
-      });
-    }
-    if (hasAudio && params.audioBase64) {
-      chatParts.push({
-        inline_data: {
-          mime_type: params.audioMime || "audio/webm",
-          data: stripDataUrlPrefix(params.audioBase64),
-        },
-      });
-    }
-
-    try {
-      const text = await callGeminiSingleAttempt(
-        params.geminiKey,
-        chatParts,
-        0.2,
-        "gemini-2.5-flash",
-        CHAT_VISION_TIMEOUT_MS
-      );
-      const parsed = parseJsonSafe<Partial<ExtractedChunk>>(text, {});
-      return applyContextIsolation(
-        enforceChatRelevance(
-          sanitizeExtractedChunk(parsed),
-          params.targetChatFilter,
-          params.isPinned
-        ),
-        "chat"
-      );
-    } catch (geminiErr) {
-      const geminiReason =
-        geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      throw new Error(
-        groqErrorReason
-          ? `Groq Vision failed (${groqErrorReason}); Gemini fallback failed (${geminiReason})`
-          : geminiReason
-      );
-    }
+    const groqResult = await runGroqParallelCapture({
+      groqKey: params.groqKey,
+      sessionType: "chat",
+      systemPrompt,
+      screenFrameBase64: params.screenFrameBase64,
+      hasAudio,
+      audioBase64: params.audioBase64,
+      audioMime: params.audioMime,
+      audioPeakLevel: params.audioPeakLevel,
+      visionTimeoutMs: CHAT_DOC_VISION_TIMEOUT_MS,
+      retryOn429: Boolean(params.retryOn429),
+    });
+    return applyContextIsolation(
+      enforceChatRelevance(
+        groqResult,
+        params.targetChatFilter,
+        params.isPinned
+      ),
+      "chat"
+    );
   }
 
   if (params.sessionType === "document") {
-    const DOC_VISION_TIMEOUT_MS = 20000;
-    let groqErrorReason = "";
-
-    if (params.groqKey) {
-      try {
-        const docResult = await runGroqParallelCapture({
-          groqKey: params.groqKey,
-          systemPrompt,
-          screenFrameBase64: params.screenFrameBase64,
-          hasAudio: false,
-          visionTimeoutMs: DOC_VISION_TIMEOUT_MS,
-        });
-        if (docResult.visual_summary || !params.screenFrameBase64) {
-          return applyContextIsolation(
-            enforceDocumentRelevance(docResult, params.isPinned),
-            "document"
-          );
-        }
-        groqErrorReason =
-          docResult.vision_debug ||
-          "Groq Vision returned an empty visual_summary for this document frame.";
-      } catch (groqErr) {
-        groqErrorReason =
-          groqErr instanceof Error ? groqErr.message : String(groqErr);
-      }
-    }
-
-    if (!params.geminiKey) {
-      throw new Error(
-        groqErrorReason ||
-          "Document capture failed and no Google Gemini API key is configured."
-      );
-    }
-
-    const docParts: Array<Record<string, unknown>> = [{ text: systemPrompt }];
-    if (params.screenFrameBase64) {
-      docParts.push({
-        inline_data: {
-          mime_type: "image/jpeg",
-          data: stripDataUrlPrefix(params.screenFrameBase64),
-        },
-      });
-    }
-
-    const text = await callGeminiSingleAttempt(
-      params.geminiKey,
-      docParts,
-      0.2,
-      "gemini-2.5-flash",
-      DOC_VISION_TIMEOUT_MS
-    );
-    const parsed = parseJsonSafe<Partial<ExtractedChunk>>(text, {});
+    const docResult = await runGroqParallelCapture({
+      groqKey: params.groqKey,
+      sessionType: "document",
+      systemPrompt,
+      screenFrameBase64: params.screenFrameBase64,
+      hasAudio: false,
+      visionTimeoutMs: CHAT_DOC_VISION_TIMEOUT_MS,
+      retryOn429: Boolean(params.retryOn429),
+    });
     return applyContextIsolation(
-      enforceDocumentRelevance(sanitizeExtractedChunk(parsed), params.isPinned),
+      enforceDocumentRelevance(docResult, params.isPinned),
       "document"
     );
   }
 
-  // Groq-first capture: run Groq Vision + Whisper in parallel whenever groqKey is available
-  if (params.groqKey) {
-    try {
-      const meetingGroqResult = await runGroqParallelCapture({
-        groqKey: params.groqKey,
-        systemPrompt,
-        screenFrameBase64: params.screenFrameBase64,
-        hasAudio,
-        audioBase64: params.audioBase64,
-        audioMime: params.audioMime,
-        audioPeakLevel: params.audioPeakLevel,
-      });
-      return applyContextIsolation(meetingGroqResult, "meeting");
-    } catch (groqErr) {
-      if (!params.geminiKey) {
-        throw groqErr;
-      }
-      console.warn(
-        "[TabNote AI] Groq capture failed, falling back to Gemini single-attempt:",
-        groqErr instanceof Error ? groqErr.message : groqErr
-      );
-    }
-  }
-
-  // Fallback to fast single-attempt Gemini capture when groqKey is absent or Groq fails
-  const parts: Array<Record<string, unknown>> = [{ text: systemPrompt }];
-
-  if (params.screenFrameBase64) {
-    parts.push({
-      inline_data: {
-        mime_type: "image/jpeg",
-        data: stripDataUrlPrefix(params.screenFrameBase64),
-      },
-    });
-  }
-
-  if (hasAudio && params.audioBase64) {
-    parts.push({
-      inline_data: {
-        mime_type: params.audioMime || "audio/webm",
-        data: stripDataUrlPrefix(params.audioBase64),
-      },
-    });
-  }
-
-  const text = await callGeminiSingleAttempt(params.geminiKey, parts, 0.2);
-  const parsed = parseJsonSafe<Partial<ExtractedChunk>>(text, {});
-  return applyContextIsolation(sanitizeExtractedChunk(parsed), "meeting");
+  // Meeting / Lecture pipeline (audio via whisper-large-v3-turbo + vision via llama-4-scout)
+  const meetingResult = await runGroqParallelCapture({
+    groqKey: params.groqKey,
+    sessionType: "meeting",
+    systemPrompt,
+    screenFrameBase64: params.screenFrameBase64,
+    hasAudio,
+    audioBase64: params.audioBase64,
+    audioMime: params.audioMime,
+    audioPeakLevel: params.audioPeakLevel,
+  });
+  return applyContextIsolation(meetingResult, "meeting");
 }
 
 function formatLogsForPrompt(logs: TabLog[]): string {
@@ -1025,7 +752,10 @@ function formatLogsForPrompt(logs: TabLog[]): string {
       if (log.visual_summary) {
         parts.push(`Visual Content: ${log.visual_summary}`);
       }
-      if (log.audio_transcript && !isSilentWhisperHallucination(log.audio_transcript)) {
+      if (
+        log.audio_transcript &&
+        !isSilentWhisperHallucination(log.audio_transcript)
+      ) {
         parts.push(`Spoken Audio: ${log.audio_transcript}`);
       }
       return parts.join("\n");
@@ -1047,8 +777,6 @@ function isValidDomain(val: string | undefined): val is NoteDomain {
 }
 
 async function classifySessionDomain(params: {
-  provider: AIProvider;
-  geminiKey: string;
   groqKey: string;
   sessionType: SessionMode;
   formattedLogs: string;
@@ -1071,26 +799,17 @@ async function classifySessionDomain(params: {
     'Return ONLY valid JSON: { "domain": "math" | "physics" | "business" | "tech" | "chat" | "theory" }',
     "",
     "LOGS:",
-    params.formattedLogs.slice(0, 8000),
+    params.formattedLogs.slice(0, 6000),
   ].join("\n");
 
   try {
-    let rawText = "{}";
-    if (params.provider === "groq") {
-      if (params.groqKey) {
-        rawText = await callGroqChatCompletion(params.groqKey, classifyPrompt, 0.1);
-      }
-    } else {
-      const res = await callGeminiWithFallback({
-        geminiKey: params.geminiKey,
-        groqKey: params.groqKey,
-        parts: [{ text: classifyPrompt }],
-        temperature: 0.1,
-        groqFallbackPrompt: classifyPrompt,
-      });
-      rawText = res.text;
-    }
-
+    const rawText = await callGroqChatCompletion(
+      params.groqKey,
+      classifyPrompt,
+      0.1,
+      10000,
+      true
+    );
     const parsed = parseJsonSafe<{ domain?: string }>(rawText, {});
     if (isValidDomain(parsed.domain)) {
       return parsed.domain;
@@ -1310,24 +1029,72 @@ function normalizeStructuredNote(
   };
 }
 
+/**
+ * Condenses very large log strings into <= 12,000-char (~3,000 token) batches
+ * so final note synthesis stays safely below Groq's per-minute token ceiling.
+ */
+async function condenseLargeLogsIfNeeded(
+  groqKey: string,
+  formattedLogs: string
+): Promise<string> {
+  if (formattedLogs.length <= MAX_PDF_CHUNK_CHARS) {
+    return formattedLogs;
+  }
+
+  const sections = formattedLogs.split("\n\n---\n\n");
+  const batches: string[] = [];
+  let buf = "";
+
+  for (const section of sections) {
+    if (buf.length + section.length > MAX_PDF_CHUNK_CHARS && buf.length > 0) {
+      batches.push(buf);
+      buf = section;
+    } else {
+      buf += `${buf ? "\n\n---\n\n" : ""}${section}`;
+    }
+  }
+  if (buf) batches.push(buf);
+
+  const condensedParts: string[] = [];
+  for (let i = 0; i < batches.length; i++) {
+    const prompt = [
+      "Condense the following chronological content logs into a dense, lossless factual summary preserving all formulas, definitions, names, decisions, links, code, and [PINNED BY USER] items.",
+      'Return ONLY valid JSON: { "condensed": string }',
+      "",
+      batches[i],
+    ].join("\n");
+
+    const raw = await callGroqChatCompletion(
+      groqKey,
+      prompt,
+      0.15,
+      SYNTHESIS_TIMEOUT_MS,
+      true
+    );
+    const parsed = parseJsonSafe<{ condensed?: string }>(raw, {});
+    condensedParts.push((parsed.condensed || batches[i].slice(0, 3500)).trim());
+  }
+
+  return condensedParts.join("\n\n---\n\n");
+}
+
 export async function generateStructuredNote(
   params: SummarizeSessionParams
 ): Promise<StructuredNote> {
-  if (params.provider === "groq" && !params.groqKey) {
-    throw new Error("Missing Groq API key.");
-  }
-  if (params.provider !== "groq" && !params.geminiKey && !params.groqKey) {
-    throw new Error("Missing Google Gemini API key.");
+  if (!params.groqKey) {
+    throw new Error("Missing Groq API key (GROQ_API_KEY).");
   }
 
-  const formattedLogs = formatLogsForPrompt(params.logs);
+  const rawFormattedLogs = formatLogsForPrompt(params.logs);
+  const formattedLogs = await condenseLargeLogsIfNeeded(
+    params.groqKey,
+    rawFormattedLogs
+  );
 
   const chosenDomain: NoteDomain =
     params.noteFormat && params.noteFormat !== "auto"
       ? params.noteFormat
       : await classifySessionDomain({
-          provider: params.provider,
-          geminiKey: params.geminiKey,
           groqKey: params.groqKey,
           sessionType: params.sessionType,
           formattedLogs,
@@ -1340,26 +1107,13 @@ export async function generateStructuredNote(
     formattedLogs,
   });
 
-  if (params.provider === "groq") {
-    const text = await callGroqChatCompletion(
-      params.groqKey,
-      prompt,
-      0.25,
-      15000
-    );
-    return normalizeStructuredNote(
-      parseJsonSafe<Partial<StructuredNote>>(text, {}),
-      chosenDomain
-    );
-  }
-
-  const { text } = await callGeminiWithFallback({
-    geminiKey: params.geminiKey,
-    groqKey: params.groqKey,
-    parts: [{ text: prompt }],
-    temperature: 0.25,
-    groqFallbackPrompt: prompt,
-  });
+  const text = await callGroqChatCompletion(
+    params.groqKey,
+    prompt,
+    0.25,
+    SYNTHESIS_TIMEOUT_MS,
+    true
+  );
 
   return normalizeStructuredNote(
     parseJsonSafe<Partial<StructuredNote>>(text, {}),
@@ -1368,3 +1122,143 @@ export async function generateStructuredNote(
 }
 
 export const synthesizeStructuredNote = generateStructuredNote;
+
+export interface UploadedPdfResult {
+  pages: Array<{
+    pageLabel: string;
+    chunk: ExtractedChunk;
+  }>;
+  context_mismatch: boolean;
+  mismatch_reason?: string;
+}
+
+export async function analyzeUploadedPdf(params: {
+  groqKey: string;
+  pdfBuffer: Buffer;
+  fileName: string;
+  sessionType: "chat" | "document";
+  targetChatFilter?: string | null;
+}): Promise<UploadedPdfResult> {
+  if (!params.groqKey) {
+    throw new Error("Missing Groq API key (GROQ_API_KEY).");
+  }
+
+  let pageTexts: string[] = [];
+  try {
+    const parsedPdf = await extractText(new Uint8Array(params.pdfBuffer), {
+      mergePages: false,
+    });
+    pageTexts = Array.isArray(parsedPdf.text)
+      ? parsedPdf.text.map((p) => String(p || "").trim())
+      : [String(parsedPdf.text || "").trim()];
+  } catch (err) {
+    throw new Error(
+      `Failed to parse PDF "${params.fileName}": ${
+        err instanceof Error ? err.message : "Invalid PDF file"
+      }`
+    );
+  }
+
+  const combinedText = pageTexts.filter(Boolean).join("\n\n");
+  if (!combinedText) {
+    throw new Error(
+      `No selectable text found in "${params.fileName}". Please upload a text-based PDF or convert scanned pages to PNG/JPG screenshots for Groq Vision OCR.`
+    );
+  }
+
+  const basePrompt = buildCaptureSystemPrompt(
+    params.sessionType,
+    params.targetChatFilter,
+    false
+  );
+
+  // Chunk large PDFs cleanly under 4,500 tokens (~12,000 chars) per Groq request
+  const pageGroups: Array<{ label: string; text: string }> = [];
+  let currentLabel = `${params.fileName} (p.1)`;
+  let currentStart = 1;
+  let currentBuf = "";
+
+  pageTexts.forEach((rawPageText, idx) => {
+    const pageNum = idx + 1;
+    if (!rawPageText) return;
+
+    // Split any single overly long page into <= MAX_PDF_CHUNK_CHARS segments
+    const slices: string[] = [];
+    for (let i = 0; i < rawPageText.length; i += MAX_PDF_CHUNK_CHARS) {
+      slices.push(rawPageText.slice(i, i + MAX_PDF_CHUNK_CHARS));
+    }
+
+    for (const slice of slices) {
+      if (
+        currentBuf.length + slice.length > MAX_PDF_CHUNK_CHARS &&
+        currentBuf.length > 0
+      ) {
+        pageGroups.push({
+          label:
+            currentStart === pageNum - 1
+              ? `${params.fileName} (p.${currentStart})`
+              : `${params.fileName} (p.${currentStart}-${pageNum - 1})`,
+          text: currentBuf,
+        });
+        currentStart = pageNum;
+        currentBuf = `[Page ${pageNum}]\n${slice}`;
+      } else {
+        if (!currentBuf) currentStart = pageNum;
+        currentBuf += `${currentBuf ? "\n\n" : ""}[Page ${pageNum}]\n${slice}`;
+      }
+      currentLabel = `${params.fileName} (p.${currentStart}${
+        pageNum > currentStart ? `-${pageNum}` : ""
+      })`;
+    }
+  });
+
+  if (currentBuf) {
+    pageGroups.push({ label: currentLabel, text: currentBuf });
+  }
+
+  const results: Array<{ pageLabel: string; chunk: ExtractedChunk }> = [];
+  for (const group of pageGroups) {
+    const prompt = [
+      basePrompt,
+      `Uploaded PDF excerpt (${group.label}):`,
+      group.text,
+    ].join("\n\n");
+
+    const rawText = await callGroqChatCompletion(
+      params.groqKey,
+      prompt,
+      0.2,
+      SYNTHESIS_TIMEOUT_MS,
+      true
+    );
+
+    const parsed = parseJsonSafe<Partial<ExtractedChunk>>(rawText, {});
+    const checked = applyContextIsolation(
+      params.sessionType === "chat"
+        ? enforceChatRelevance(
+            sanitizeExtractedChunk(parsed),
+            params.targetChatFilter,
+            false
+          )
+        : enforceDocumentRelevance(sanitizeExtractedChunk(parsed), false),
+      params.sessionType
+    );
+
+    if (checked.context_mismatch) {
+      return {
+        pages: [],
+        context_mismatch: true,
+        mismatch_reason: checked.mismatch_reason,
+      };
+    }
+
+    if (
+      checked.relevant &&
+      (checked.visual_summary || checked.combined_summary)
+    ) {
+      results.push({ pageLabel: group.label, chunk: checked });
+    }
+  }
+
+  return { pages: results, context_mismatch: false };
+}

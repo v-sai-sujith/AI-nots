@@ -20,15 +20,31 @@ const UNICODE_REPLACEMENTS: Array<[RegExp, string]> = [
   [/&ge;/g, ">="],
   [/&ne;/g, "!="],
   [/&rarr;/g, "->"],
+  // Unicode fractions
+  [/½/g, "1/2"],
+  [/⅓/g, "1/3"],
+  [/⅔/g, "2/3"],
+  [/¼/g, "1/4"],
+  [/¾/g, "3/4"],
+  [/⅕/g, "1/5"],
+  [/⅖/g, "2/5"],
+  [/⅗/g, "3/5"],
+  [/⅘/g, "4/5"],
+  [/⅙/g, "1/6"],
+  [/⅚/g, "5/6"],
+  [/⅛/g, "1/8"],
+  [/⅜/g, "3/8"],
+  [/⅝/g, "5/8"],
+  [/⅞/g, "7/8"],
   // Math & logic symbols unsupported in standard PDF Helvetica
-  [/∑/g, "SUM"],
-  [/∫/g, "INT"],
-  [/∏/g, "PROD"],
+  [/∑|Σ/g, "Sum"],
+  [/∫/g, "Int"],
+  [/∏/g, "Prod"],
   [/√/g, "sqrt"],
   [/≤/g, "<="],
   [/≥/g, ">="],
   [/≠/g, "!="],
-  [/≈/g, "~="],
+  [/≈/g, "~"],
   [/≡/g, "==="],
   [/→/g, "->"],
   [/←/g, "<-"],
@@ -55,29 +71,36 @@ const UNICODE_REPLACEMENTS: Array<[RegExp, string]> = [
   [/σ/g, "sigma"],
   [/ω/g, "omega"],
   [/Ω/g, "Ohm"],
+  [/⁰/g, "^0"],
+  [/¹/g, "^1"],
   [/²/g, "^2"],
   [/³/g, "^3"],
-  [/¹/g, "^1"],
-  [/⁰/g, "^0"],
+  [/⁴/g, "^4"],
+  [/⁵/g, "^5"],
+  [/⁶/g, "^6"],
+  [/⁷/g, "^7"],
+  [/⁸/g, "^8"],
+  [/⁹/g, "^9"],
   [/ⁿ/g, "^n"],
-  [/₀/g, "0"],
-  [/₁/g, "1"],
-  [/₂/g, "2"],
-  [/₃/g, "3"],
-  [/₄/g, "4"],
-  [/₅/g, "5"],
-  [/₆/g, "6"],
-  [/₇/g, "7"],
-  [/₈/g, "8"],
-  [/₉/g, "9"],
-  [/—|–/g, "-"],
+  [/₀/g, "_0"],
+  [/₁/g, "_1"],
+  [/₂/g, "_2"],
+  [/₃/g, "_3"],
+  [/₄/g, "_4"],
+  [/₅/g, "_5"],
+  [/₆/g, "_6"],
+  [/₇/g, "_7"],
+  [/₈/g, "_8"],
+  [/₉/g, "_9"],
+  [/−|–|—/g, "-"],
   [/“|”/g, '"'],
   [/‘|’/g, "'"],
   [/…/g, "..."],
 ];
 
 function sanitizePdfText(input: string): string {
-  let out = String(input || "");
+  // Convert literal escaped \n sequences into actual newlines before formatting
+  let out = String(input || "").replace(/\\n/g, "\n");
   for (const [pattern, replacement] of UNICODE_REPLACEMENTS) {
     out = out.replace(pattern, replacement);
   }
@@ -107,7 +130,11 @@ export function exportNoteToPdf(note: StructuredNote): void {
   };
 
   const addSectionHeader = (title: string) => {
-    ensureSpace(12);
+    // Never orphan a section heading at the bottom of a page: require >= 38mm remaining
+    if (BOTTOM_LIMIT_MM - y < 38) {
+      doc.addPage();
+      y = 20;
+    }
     y += 3;
     doc.setFont("helvetica", "bold");
     doc.setFontSize(11.5);
@@ -312,6 +339,10 @@ export function exportNoteToPdf(note: StructuredNote): void {
   if (note.details_and_context.length > 0) {
     addSectionHeader(domainMeta.breakdownHeading);
     for (const item of note.details_and_context) {
+      if (BOTTOM_LIMIT_MM - y < 20) {
+        doc.addPage();
+        y = 20;
+      }
       addWrappedParagraph(item.topic, {
         indentMm: 1,
         fontSize: 10.5,

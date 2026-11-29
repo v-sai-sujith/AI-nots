@@ -1,4 +1,4 @@
-export type AIProvider = "gemini" | "groq";
+export type AIProvider = "groq";
 
 export type SessionMode = "meeting" | "chat" | "document";
 
@@ -81,8 +81,6 @@ export interface CapturePayload {
 }
 
 export interface CredentialsConfig {
-  aiProvider: AIProvider;
-  geminiKey: string;
   groqKey: string;
   supabaseUrl: string;
   supabaseKey: string;

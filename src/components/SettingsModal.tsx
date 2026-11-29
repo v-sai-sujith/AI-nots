@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
-import { X, KeyRound, Database, CheckCircle2, Sparkles } from "lucide-react";
-import type { AIProvider, CredentialsConfig } from "@/types/tabnote";
+import React, { useEffect, useState } from "react";
+import { CheckCircle2, Database, KeyRound, Sparkles, X } from "lucide-react";
+import type { CredentialsConfig } from "@/types/tabnote";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -33,10 +33,6 @@ export function SettingsModal({
     onClose();
   };
 
-  const setProvider = (aiProvider: AIProvider) => {
-    setForm((prev) => ({ ...prev, aiProvider }));
-  };
-
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
       <div className="w-full max-w-lg rounded-2xl border border-sky-100 bg-white shadow-xl">
@@ -47,7 +43,7 @@ export function SettingsModal({
             </div>
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                API Keys &amp; Supabase Settings
+                Groq API Key &amp; Supabase Settings
               </h2>
               <p className="text-xs text-slate-500">
                 Stored locally in your browser &amp; sent via request headers.
@@ -65,82 +61,34 @@ export function SettingsModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5 p-6">
-          <div>
-            <label className="mb-2 block text-xs font-semibold uppercase tracking-wide text-slate-600">
-              Active Cloud AI Provider
-            </label>
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => setProvider("gemini")}
-                className={`flex flex-col items-start rounded-xl border p-3 text-left transition ${
-                  form.aiProvider === "gemini"
-                    ? "border-sky-600 bg-sky-50/70 ring-1 ring-sky-600"
-                    : "border-slate-200 bg-white hover:border-sky-300"
-                }`}
-              >
-                <div className="flex w-full items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-900">
-                    Google Gemini
-                  </span>
-                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700">
-                    <Sparkles className="h-2.5 w-2.5" /> Recommended
-                  </span>
-                </div>
-                <span className="mt-1 text-[11px] text-slate-500">
-                  gemini-3.5-flash-lite + gemini-3.8-flash
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setProvider("groq")}
-                className={`flex flex-col items-start rounded-xl border p-3 text-left transition ${
-                  form.aiProvider === "groq"
-                    ? "border-sky-600 bg-sky-50/70 ring-1 ring-sky-600"
-                    : "border-slate-200 bg-white hover:border-sky-300"
-                }`}
-              >
-                <span className="text-sm font-semibold text-slate-900">
-                  Groq Cloud
-                </span>
-                <span className="mt-1 text-[11px] text-slate-500">
-                  whisper-large-v3-turbo + gpt-oss-20b
-                </span>
-              </button>
+          <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-slate-900">
+                Groq Cloud AI (Single-Key Multi-Model Cascade)
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700">
+                <Sparkles className="h-2.5 w-2.5" /> Active
+              </span>
             </div>
+            <p className="mt-1 text-[11px] text-slate-600">
+              Audio: whisper-large-v3-turbo · Vision: llama-4-scout · Synthesis:
+              gpt-oss-120b → gpt-oss-20b → qwen3.8-27b
+            </p>
           </div>
 
-          <div className="space-y-3">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700">
-                Google Gemini API Key
-              </label>
-              <input
-                type="password"
-                value={form.geminiKey}
-                onChange={(e) =>
-                  setForm((prev) => ({ ...prev, geminiKey: e.target.value }))
-                }
-                placeholder="AIzaSy... (or leave blank to use server env)"
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
-              />
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700">
-                Groq API Key
-              </label>
-              <input
-                type="password"
-                value={form.groqKey}
-                onChange={(e) =>
-                  setForm((prev) => ({ ...prev, groqKey: e.target.value }))
-                }
-                placeholder="gsk_... (or leave blank to use server env)"
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
-              />
-            </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              Groq API Key (GROQ_API_KEY)
+            </label>
+            <input
+              type="password"
+              value={form.groqKey}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, groqKey: e.target.value }))
+              }
+              placeholder="gsk_... (or leave blank to use server GROQ_API_KEY)"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+            />
           </div>
 
           <div className="space-y-3 border-t border-slate-100 pt-4">

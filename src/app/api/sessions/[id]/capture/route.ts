@@ -28,8 +28,6 @@ export async function POST(
     const isPinned = Boolean(body.is_pinned);
 
     const extracted = await analyzeCaptureChunk({
-      provider: config.aiProvider,
-      geminiKey: config.geminiKey,
       groqKey: config.groqKey,
       screenFrameBase64: body.screen_frame_base64 || "",
       audioBase64: body.audio_base64 || null,

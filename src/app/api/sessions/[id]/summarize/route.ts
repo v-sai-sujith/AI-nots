@@ -103,8 +103,6 @@ export async function POST(
     }
 
     const finalNote = await generateStructuredNote({
-      provider: config.aiProvider,
-      geminiKey: config.geminiKey,
       groqKey: config.groqKey,
       sessionType,
       targetChatFilter: session.target_chat_filter,

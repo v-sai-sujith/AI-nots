@@ -3,39 +3,17 @@ import type { AIProvider } from "@/types/tabnote";
 
 export interface ResolvedRequestConfig {
   aiProvider: AIProvider;
-  aiKey: string;
-  geminiKey: string;
   groqKey: string;
   supabaseUrl: string;
   supabaseKey: string;
 }
 
 export function resolveRequestConfig(req: NextRequest): ResolvedRequestConfig {
-  const headerProvider = req.headers.get("x-ai-provider")?.trim().toLowerCase();
-  const envProvider = process.env.AI_PROVIDER?.trim().toLowerCase();
-  const aiProvider: AIProvider =
-    headerProvider === "groq" ||
-    (headerProvider !== "gemini" && envProvider === "groq")
-      ? "groq"
-      : "gemini";
-
-  const headerAiKey = req.headers.get("x-ai-key")?.trim() || "";
-  const headerGeminiKey = req.headers.get("x-gemini-key")?.trim() || "";
   const headerGroqKey = req.headers.get("x-groq-key")?.trim() || "";
-
-  const geminiKey =
-    headerGeminiKey ||
-    (aiProvider === "gemini" ? headerAiKey : "") ||
-    process.env.GEMINI_API_KEY?.trim() ||
-    "";
+  const headerAiKey = req.headers.get("x-ai-key")?.trim() || "";
 
   const groqKey =
-    headerGroqKey ||
-    (aiProvider === "groq" ? headerAiKey : "") ||
-    process.env.GROQ_API_KEY?.trim() ||
-    "";
-
-  const aiKey = aiProvider === "groq" ? groqKey : geminiKey;
+    headerGroqKey || headerAiKey || process.env.GROQ_API_KEY?.trim() || "";
 
   const supabaseUrl =
     req.headers.get("x-supabase-url")?.trim() ||
@@ -50,9 +28,7 @@ export function resolveRequestConfig(req: NextRequest): ResolvedRequestConfig {
     "";
 
   return {
-    aiProvider,
-    aiKey,
-    geminiKey,
+    aiProvider: "groq",
     groqKey,
     supabaseUrl,
     supabaseKey,

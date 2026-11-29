@@ -21,9 +21,12 @@ import {
   Radio,
   RefreshCw,
   Settings,
+  Sparkles,
   Square,
+  Upload,
   Users,
   Video,
+  X,
 } from "lucide-react";
 import { SettingsModal } from "@/components/SettingsModal";
 import { getDomainMeta } from "@/lib/domain-labels";
@@ -47,8 +50,6 @@ const ENV_SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const ENV_SUPABASE_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 
 const DEFAULT_CREDENTIALS: CredentialsConfig = {
-  aiProvider: "gemini",
-  geminiKey: "",
   groqKey: "",
   supabaseUrl: ENV_SUPABASE_URL,
   supabaseKey: ENV_SUPABASE_KEY,
@@ -71,6 +72,47 @@ function formatElapsedLabel(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function downscaleImageFile(file: File): Promise<File> {
+  if (!file.type.startsWith("image/")) return file;
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Image decode failed"));
+      el.src = objectUrl;
+    });
+    URL.revokeObjectURL(objectUrl);
+
+    const maxWidth = 1280;
+    const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+    const width = Math.round(img.width * scale);
+    const height = Math.round(img.height * scale);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.72)
+    );
+    if (!blob) return file;
+    const baseName = file.name.replace(/\.[^.]+$/, "") || "screenshot";
+    return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
+  } catch {
+    return file;
+  }
 }
 
 export default function TabNotePage() {
@@ -101,9 +143,19 @@ export default function TabNotePage() {
   const [finalNote, setFinalNote] = useState<StructuredNote | null>(null);
   const [savedSessions, setSavedSessions] = useState<TabSession[]>([]);
   const [supabaseConnected, setSupabaseConnected] = useState<boolean | null>(null);
+  const [serverGroqReady, setServerGroqReady] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+
+  // File upload state (Chat & Document modes only)
+  const [queuedFiles, setQueuedFiles] = useState<File[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [isUploadingFiles, setIsUploadingFiles] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState<string | null>(
+    null
+  );
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Refs for stable interval & media access
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -174,18 +226,16 @@ export default function TabNotePage() {
     logsRef.current = logs;
   }, [logs]);
 
-  const buildHeaders = useCallback(
+  const buildAuthHeaders = useCallback(
     (creds: CredentialsConfig = credentialsRef.current): Record<string, string> => {
-      const activeKey =
-        creds.aiProvider === "groq" ? creds.groqKey : creds.geminiKey;
+      const groqKey = creds.groqKey.trim();
       const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        "x-ai-provider": creds.aiProvider,
+        "x-ai-provider": "groq",
       };
-      if (activeKey.trim()) headers["x-ai-key"] = activeKey.trim();
-      if (creds.geminiKey.trim())
-        headers["x-gemini-key"] = creds.geminiKey.trim();
-      if (creds.groqKey.trim()) headers["x-groq-key"] = creds.groqKey.trim();
+      if (groqKey) {
+        headers["x-ai-key"] = groqKey;
+        headers["x-groq-key"] = groqKey;
+      }
       if (creds.supabaseUrl.trim())
         headers["x-supabase-url"] = creds.supabaseUrl.trim();
       if (creds.supabaseKey.trim())
@@ -193,6 +243,14 @@ export default function TabNotePage() {
       return headers;
     },
     []
+  );
+
+  const buildHeaders = useCallback(
+    (creds: CredentialsConfig = credentialsRef.current): Record<string, string> => ({
+      "Content-Type": "application/json",
+      ...buildAuthHeaders(creds),
+    }),
+    [buildAuthHeaders]
   );
 
   const fetchSavedSessions = useCallback(
@@ -215,6 +273,27 @@ export default function TabNotePage() {
     [buildHeaders]
   );
 
+  const checkHealth = useCallback(
+    async (creds?: CredentialsConfig) => {
+      try {
+        const res = await fetch("/api/health", {
+          headers: buildAuthHeaders(creds),
+        });
+        const data = (await res.json()) as {
+          groqConfigured?: boolean;
+          supabaseConfigured?: boolean;
+        };
+        setServerGroqReady(Boolean(data.groqConfigured));
+        if (typeof data.supabaseConfigured === "boolean" && !data.supabaseConfigured) {
+          setSupabaseConnected(false);
+        }
+      } catch {
+        // Ignore network errors on health check
+      }
+    },
+    [buildAuthHeaders]
+  );
+
   // Load credentials from localStorage on mount
   useEffect(() => {
     let loaded = { ...DEFAULT_CREDENTIALS };
@@ -223,8 +302,7 @@ export default function TabNotePage() {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<CredentialsConfig>;
         loaded = {
-          ...DEFAULT_CREDENTIALS,
-          ...parsed,
+          groqKey: parsed.groqKey?.trim() || "",
           supabaseUrl: parsed.supabaseUrl?.trim() || ENV_SUPABASE_URL,
           supabaseKey: parsed.supabaseKey?.trim() || ENV_SUPABASE_KEY,
         };
@@ -234,8 +312,9 @@ export default function TabNotePage() {
     }
     setCredentials(loaded);
     credentialsRef.current = loaded;
+    void checkHealth(loaded);
     void fetchSavedSessions(loaded);
-  }, [fetchSavedSessions]);
+  }, [checkHealth, fetchSavedSessions]);
 
   const handleSaveCredentials = (next: CredentialsConfig) => {
     setCredentials(next);
@@ -246,6 +325,7 @@ export default function TabNotePage() {
       // Ignore storage quota errors
     }
     setErrorMessage(null);
+    void checkHealth(next);
     void fetchSavedSessions(next);
   };
 
@@ -908,6 +988,178 @@ export default function TabNotePage() {
     await summarizeSession(currentSessionId);
   };
 
+  const addFilesToQueue = (incoming: FileList | File[]) => {
+    if (sessionMode !== "chat" && sessionMode !== "document") return;
+    const validExts = new Set(["png", "jpg", "jpeg", "webp", "pdf"]);
+    const filtered = Array.from(incoming).filter((file) => {
+      const ext = file.name.split(".").pop()?.toLowerCase() || "";
+      return (
+        validExts.has(ext) ||
+        file.type === "application/pdf" ||
+        file.type.startsWith("image/")
+      );
+    });
+    if (filtered.length === 0) {
+      setErrorMessage(
+        "Unsupported file format. Please upload PNG, JPG, JPEG, WEBP, or PDF files."
+      );
+      return;
+    }
+    setErrorMessage(null);
+    setQueuedFiles((prev) => [...prev, ...filtered]);
+  };
+
+  const handleRemoveQueuedFile = (index: number) => {
+    setQueuedFiles((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleProcessQueuedFiles = async (autoSummarize: boolean) => {
+    if (
+      queuedFiles.length === 0 ||
+      isUploadingFiles ||
+      isSummarizing ||
+      (sessionMode !== "chat" && sessionMode !== "document")
+    ) {
+      return;
+    }
+
+    setErrorMessage(null);
+    setCaptureNotice(null);
+    setIsUploadingFiles(true);
+
+    try {
+      // Reuse active matching session or create a new Supabase session
+      let sid =
+        currentSessionId && loadedSessionMode === sessionMode
+          ? currentSessionId
+          : null;
+
+      if (!sid) {
+        setUploadProgressText("Creating session...");
+        const sessionRes = await fetch("/api/sessions", {
+          method: "POST",
+          headers: buildHeaders(),
+          body: JSON.stringify({
+            session_type: sessionMode,
+            target_chat_filter: targetChatFilter.trim() || null,
+          }),
+        });
+
+        let sessionData: { session?: TabSession; error?: string } = {};
+        try {
+          sessionData = (await sessionRes.json()) as typeof sessionData;
+        } catch {
+          // Non-JSON response
+        }
+
+        if (!sessionRes.ok || !sessionData.session) {
+          setSupabaseConnected(false);
+          setErrorMessage(
+            sessionData.error ||
+              `Could not create session in Supabase (HTTP ${sessionRes.status}).`
+          );
+          return;
+        }
+
+        sid = sessionData.session.id;
+        setSupabaseConnected(true);
+        setCurrentSessionId(sid);
+        sessionIdRef.current = sid;
+        setLoadedSessionMode(sessionMode);
+        hasContextMismatchRef.current = false;
+        logsRef.current = [];
+        setLogs([]);
+        setFinalNote(null);
+      }
+
+      const filesToProcess = [...queuedFiles];
+      for (let i = 0; i < filesToProcess.length; i++) {
+        const rawFile = filesToProcess[i];
+        setUploadProgressText(
+          `Processing file ${i + 1} of ${filesToProcess.length}...`
+        );
+
+        const preparedFile = rawFile.type.startsWith("image/")
+          ? await downscaleImageFile(rawFile)
+          : rawFile;
+
+        const formData = new FormData();
+        formData.append("file", preparedFile);
+        formData.append("sessionType", sessionMode);
+        if (targetChatFilter.trim()) {
+          formData.append("targetChatFilter", targetChatFilter.trim());
+        }
+
+        const res = await fetch(`/api/sessions/${sid}/upload`, {
+          method: "POST",
+          headers: buildAuthHeaders(),
+          body: formData,
+        });
+
+        let data: {
+          skipped?: boolean;
+          reason?: string;
+          logs?: TabLog[];
+          log?: TabLog | null;
+          error?: string;
+        } = {};
+        try {
+          data = (await res.json()) as typeof data;
+        } catch {
+          // Non-JSON response
+        }
+
+        if (!res.ok) {
+          const errMsg =
+            data.error ||
+            `Generating failed: Upload error on "${rawFile.name}" (HTTP ${res.status}).`;
+          if (res.status === 422) {
+            hasContextMismatchRef.current = true;
+          }
+          setErrorMessage(errMsg);
+          setStatusMessage(null);
+          return;
+        }
+
+        if (data.skipped) {
+          const msg = data.reason || `Skipped "${rawFile.name}".`;
+          setStatusMessage(msg);
+          setCaptureNotice(msg);
+        } else {
+          const newLogs =
+            Array.isArray(data.logs) && data.logs.length > 0
+              ? data.logs
+              : data.log
+              ? [data.log]
+              : [];
+          if (newLogs.length > 0) {
+            logsRef.current = [...logsRef.current, ...newLogs];
+            setLogs((prev) => [...prev, ...newLogs]);
+          }
+          setStatusMessage(`Extracted "${rawFile.name}" to Content Log.`);
+        }
+      }
+
+      setQueuedFiles([]);
+      setUploadProgressText(null);
+      void fetchSavedSessions();
+
+      if (autoSummarize) {
+        await summarizeSession(sid);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "File upload failed.";
+      setErrorMessage(
+        msg.startsWith("Generating failed")
+          ? msg
+          : `Generating failed: ${msg}`
+      );
+    } finally {
+      setIsUploadingFiles(false);
+      setUploadProgressText(null);
+    }
+  };
+
   const handleLoadSession = async (sessionId: string) => {
     if (!sessionId) return;
     setErrorMessage(null);
@@ -951,9 +1203,7 @@ export default function TabNotePage() {
 
   // Status badges
   const hasCustomApiKey =
-    credentials.aiProvider === "groq"
-      ? Boolean(credentials.groqKey.trim())
-      : Boolean(credentials.geminiKey.trim());
+    Boolean(credentials.groqKey.trim()) || serverGroqReady;
 
   const hasCustomSupabase =
     Boolean(credentials.supabaseUrl.trim()) &&
@@ -1302,6 +1552,156 @@ export default function TabNotePage() {
             </div>
           </div>
 
+          {/* Upload Screenshots or PDFs (Strictly Chat Thread & Documents / Articles modes) */}
+          {(sessionMode === "chat" || sessionMode === "document") && (
+            <div className="rounded-2xl border border-sky-100 bg-white p-5 shadow-xs">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Upload className="h-4 w-4 text-sky-600" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                    Upload Screenshots or PDFs
+                  </h3>
+                </div>
+                {uploadProgressText && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    {uploadProgressText}
+                  </span>
+                )}
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFiles(true);
+                }}
+                onDragLeave={() => setIsDraggingFiles(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFiles(false);
+                  if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                    addFilesToQueue(e.dataTransfer.files);
+                  }
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition ${
+                  isDraggingFiles
+                    ? "border-sky-600 bg-sky-50"
+                    : "border-sky-200 bg-sky-50/30 hover:border-sky-400 hover:bg-sky-50/60"
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept={
+                    sessionMode === "chat"
+                      ? ".png,.jpg,.jpeg,.webp,.pdf,image/png,image/jpeg,image/webp,application/pdf"
+                      : ".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
+                  }
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files.length > 0) {
+                      addFilesToQueue(e.target.files);
+                      e.target.value = "";
+                    }
+                  }}
+                  className="hidden"
+                />
+                <Upload className="mb-2 h-6 w-6 text-sky-600" />
+                <p className="text-xs font-semibold text-slate-800">
+                  {sessionMode === "chat"
+                    ? "Drop chat screenshots or chat export PDFs"
+                    : "Drop PDFs, lecture notes, or page screenshots"}
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Drag &amp; drop files here or click to browse (PNG, JPG, WEBP,
+                  PDF)
+                </p>
+              </div>
+
+              {queuedFiles.length > 0 && (
+                <div className="mt-3 space-y-2">
+                  <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1">
+                    {queuedFiles.map((file, idx) => {
+                      const isPdf =
+                        file.type === "application/pdf" ||
+                        file.name.toLowerCase().endsWith(".pdf");
+                      return (
+                        <div
+                          key={`${file.name}-${idx}`}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-sky-100 bg-sky-50/40 px-3 py-1.5 text-xs"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                isPdf
+                                  ? "bg-rose-100 text-rose-700"
+                                  : "bg-sky-100 text-sky-700"
+                              }`}
+                            >
+                              {isPdf ? "PDF" : "Image"}
+                            </span>
+                            <span className="truncate font-medium text-slate-800">
+                              {file.name}
+                            </span>
+                            <span className="shrink-0 text-[11px] text-slate-500">
+                              {formatFileSize(file.size)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isUploadingFiles}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemoveQueuedFile(idx);
+                            }}
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700 disabled:opacity-40"
+                            aria-label={`Remove ${file.name}`}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isUploadingFiles || isSummarizing || isRecording}
+                      onClick={() => void handleProcessQueuedFiles(true)}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isUploadingFiles ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      Extract &amp; Generate Note
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isUploadingFiles || isSummarizing || isRecording}
+                      onClick={() => void handleProcessQueuedFiles(false)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Add to Session Log
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Live Preview & Audio Level */}
           <div className="rounded-2xl border border-sky-100 bg-white p-4 shadow-xs">
             <div className="mb-2.5 flex items-center justify-between">
@@ -1564,11 +1964,7 @@ export default function TabNotePage() {
                 Generating your structured note...
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                Synthesizing chronological logs with{" "}
-                {credentials.aiProvider === "groq"
-                  ? "openai/gpt-oss-20b"
-                  : "gemini-3.8-flash"}
-                .
+                Synthesizing chronological logs with Groq (openai/gpt-oss-120b).
               </p>
             </div>
           ) : !finalNote ? (

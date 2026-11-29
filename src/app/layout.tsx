@@ -4,7 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "TabNote AI — Live Screen & Audio Note Generator",
   description:
-    "Capture meetings, lectures, or filtered chat threads and synthesize structured, noise-free notes using Google Gemini or Groq.",
+    "Capture meetings, lectures, chat threads, or documents and synthesize structured, noise-free notes using Groq Cloud AI.",
 };
 
 export default function RootLayout({
