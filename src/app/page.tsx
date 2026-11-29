@@ -1,0 +1,1281 @@
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  AppWindow,
+  CheckCircle2,
+  ClipboardList,
+  Download,
+  FileText,
+  FolderOpen,
+  KeyRound,
+  Layers,
+  Loader2,
+  MessageSquareText,
+  Mic,
+  Monitor,
+  Pause,
+  Pin,
+  Play,
+  Radio,
+  Settings,
+  Square,
+  Users,
+  Video,
+} from "lucide-react";
+import { SettingsModal } from "@/components/SettingsModal";
+import { exportNoteToPdf } from "@/lib/pdf-export";
+import type {
+  CaptureTarget,
+  CredentialsConfig,
+  SessionMode,
+  StructuredNote,
+  TabLog,
+  TabSession,
+} from "@/types/tabnote";
+
+const STORAGE_KEY = "tabnote_credentials_v1";
+const CAPTURE_INTERVAL_MS = 15000;
+
+const ENV_SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
+const ENV_SUPABASE_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
+
+const DEFAULT_CREDENTIALS: CredentialsConfig = {
+  aiProvider: "gemini",
+  geminiKey: "",
+  groqKey: "",
+  supabaseUrl: ENV_SUPABASE_URL,
+  supabaseKey: ENV_SUPABASE_KEY,
+};
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = typeof reader.result === "string" ? reader.result : "";
+      const idx = res.indexOf(",");
+      resolve(idx !== -1 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error("Failed to read audio blob"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function formatElapsedLabel(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export default function TabNotePage() {
+  const [credentials, setCredentials] =
+    useState<CredentialsConfig>(DEFAULT_CREDENTIALS);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Session & capture configuration
+  const [sessionMode, setSessionMode] = useState<SessionMode>("meeting");
+  const [targetChatFilter, setTargetChatFilter] = useState("");
+  const [captureTarget, setCaptureTarget] = useState<CaptureTarget>("tab");
+
+  // Recording state
+  const [isRecording, setIsRecording] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [isSummarizing, setIsSummarizing] = useState(false);
+  const [isCapturingChunk, setIsCapturingChunk] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [hasAudioTrack, setHasAudioTrack] = useState(false);
+
+  // Data state
+  const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [logs, setLogs] = useState<TabLog[]>([]);
+  const [finalNote, setFinalNote] = useState<StructuredNote | null>(null);
+  const [savedSessions, setSavedSessions] = useState<TabSession[]>([]);
+  const [supabaseConnected, setSupabaseConnected] = useState<boolean | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Refs for stable interval & media access
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const captureTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const clockTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const credentialsRef = useRef(credentials);
+  const isPausedRef = useRef(isPaused);
+  const isRecordingRef = useRef(isRecording);
+  const sessionIdRef = useRef(currentSessionId);
+  const sessionModeRef = useRef(sessionMode);
+  const targetFilterRef = useRef(targetChatFilter);
+  const elapsedRef = useRef(elapsedSeconds);
+
+  useEffect(() => {
+    credentialsRef.current = credentials;
+  }, [credentials]);
+
+  useEffect(() => {
+    isPausedRef.current = isPaused;
+  }, [isPaused]);
+
+  useEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  useEffect(() => {
+    sessionIdRef.current = currentSessionId;
+  }, [currentSessionId]);
+
+  useEffect(() => {
+    sessionModeRef.current = sessionMode;
+  }, [sessionMode]);
+
+  useEffect(() => {
+    targetFilterRef.current = targetChatFilter;
+  }, [targetChatFilter]);
+
+  useEffect(() => {
+    elapsedRef.current = elapsedSeconds;
+  }, [elapsedSeconds]);
+
+  const buildHeaders = useCallback(
+    (creds: CredentialsConfig = credentialsRef.current): Record<string, string> => {
+      const activeKey =
+        creds.aiProvider === "groq" ? creds.groqKey : creds.geminiKey;
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "x-ai-provider": creds.aiProvider,
+      };
+      if (activeKey.trim()) headers["x-ai-key"] = activeKey.trim();
+      if (creds.supabaseUrl.trim())
+        headers["x-supabase-url"] = creds.supabaseUrl.trim();
+      if (creds.supabaseKey.trim())
+        headers["x-supabase-key"] = creds.supabaseKey.trim();
+      return headers;
+    },
+    []
+  );
+
+  const fetchSavedSessions = useCallback(
+    async (creds?: CredentialsConfig) => {
+      try {
+        const res = await fetch("/api/sessions", {
+          headers: buildHeaders(creds),
+        });
+        if (!res.ok) {
+          setSupabaseConnected(false);
+          return;
+        }
+        const data = (await res.json()) as { sessions?: TabSession[] };
+        setSavedSessions(data.sessions || []);
+        setSupabaseConnected(true);
+      } catch {
+        setSupabaseConnected(false);
+      }
+    },
+    [buildHeaders]
+  );
+
+  // Load credentials from localStorage on mount
+  useEffect(() => {
+    let loaded = { ...DEFAULT_CREDENTIALS };
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<CredentialsConfig>;
+        loaded = {
+          ...DEFAULT_CREDENTIALS,
+          ...parsed,
+          supabaseUrl: parsed.supabaseUrl?.trim() || ENV_SUPABASE_URL,
+          supabaseKey: parsed.supabaseKey?.trim() || ENV_SUPABASE_KEY,
+        };
+      }
+    } catch {
+      // Ignore malformed localStorage
+    }
+    setCredentials(loaded);
+    credentialsRef.current = loaded;
+    void fetchSavedSessions(loaded);
+  }, [fetchSavedSessions]);
+
+  const handleSaveCredentials = (next: CredentialsConfig) => {
+    setCredentials(next);
+    credentialsRef.current = next;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+    setErrorMessage(null);
+    void fetchSavedSessions(next);
+  };
+
+  const cleanupMedia = useCallback(() => {
+    if (captureTimerRef.current) {
+      clearInterval(captureTimerRef.current);
+      captureTimerRef.current = null;
+    }
+    if (clockTimerRef.current) {
+      clearInterval(clockTimerRef.current);
+      clockTimerRef.current = null;
+    }
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== "inactive"
+    ) {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore recorder stop errors
+      }
+    }
+    mediaRecorderRef.current = null;
+    audioChunksRef.current = [];
+
+    if (audioContextRef.current) {
+      void audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
+    }
+    analyserRef.current = null;
+
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop();
+      }
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setAudioLevel(0);
+    setHasAudioTrack(false);
+  }, []);
+
+  useEffect(() => {
+    return () => cleanupMedia();
+  }, [cleanupMedia]);
+
+  const captureVideoFrame = (): string => {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      return "";
+    }
+    const maxWidth = 1280;
+    const scale =
+      video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+    const width = Math.round(video.videoWidth * scale);
+    const height = Math.round(video.videoHeight * scale);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return "";
+    ctx.drawImage(video, 0, 0, width, height);
+    return canvas.toDataURL("image/jpeg", 0.75);
+  };
+
+  const flushAudioChunk = (): Promise<{
+    base64: string | null;
+    mime: string | null;
+  }> => {
+    return new Promise((resolve) => {
+      const recorder = mediaRecorderRef.current;
+      const stream = streamRef.current;
+      if (!recorder || recorder.state === "inactive") {
+        resolve({ base64: null, mime: null });
+        return;
+      }
+
+      const mimeType = recorder.mimeType || "audio/webm";
+      recorder.onstop = async () => {
+        const chunks = audioChunksRef.current;
+        audioChunksRef.current = [];
+
+        // Restart recorder if still actively recording
+        if (isRecordingRef.current && stream && stream.getAudioTracks().length > 0) {
+          try {
+            const audioStream = new MediaStream(stream.getAudioTracks());
+            const nextRecorder = new MediaRecorder(audioStream, {
+              mimeType: MediaRecorder.isTypeSupported("audio/webm")
+                ? "audio/webm"
+                : undefined,
+            });
+            nextRecorder.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) {
+                audioChunksRef.current.push(ev.data);
+              }
+            };
+            mediaRecorderRef.current = nextRecorder;
+            nextRecorder.start(1000);
+          } catch {
+            mediaRecorderRef.current = null;
+          }
+        }
+
+        if (chunks.length === 0) {
+          resolve({ base64: null, mime: null });
+          return;
+        }
+
+        try {
+          const blob = new Blob(chunks, { type: mimeType });
+          const base64 = await blobToBase64(blob);
+          resolve({ base64, mime: mimeType });
+        } catch {
+          resolve({ base64: null, mime: null });
+        }
+      };
+
+      try {
+        recorder.stop();
+      } catch {
+        resolve({ base64: null, mime: null });
+      }
+    });
+  };
+
+  const sendCaptureChunk = useCallback(
+    async (isPinned: boolean) => {
+      const sid = sessionIdRef.current;
+      if (!sid) return;
+
+      setIsCapturingChunk(true);
+      try {
+        const frameBase64 = captureVideoFrame();
+        const audio = isPinned
+          ? { base64: null, mime: null }
+          : await flushAudioChunk();
+
+        if (!frameBase64 && !audio.base64) {
+          return;
+        }
+
+        const res = await fetch(`/api/sessions/${sid}/capture`, {
+          method: "POST",
+          headers: buildHeaders(),
+          body: JSON.stringify({
+            timestamp_label: formatElapsedLabel(elapsedRef.current),
+            screen_frame_base64: frameBase64,
+            audio_base64: audio.base64,
+            audio_mime: audio.mime,
+            session_type: sessionModeRef.current,
+            target_chat_filter:
+              sessionModeRef.current === "chat"
+                ? targetFilterRef.current.trim() || null
+                : null,
+            is_pinned: isPinned,
+          }),
+        });
+
+        const data = (await res.json()) as {
+          skipped?: boolean;
+          reason?: string;
+          log?: TabLog | null;
+          error?: string;
+        };
+
+        if (!res.ok) {
+          setErrorMessage(data.error || "Capture analysis failed.");
+          return;
+        }
+
+        if (data.skipped) {
+          setStatusMessage(data.reason || "Skipped unrelated frame.");
+        } else if (data.log) {
+          setLogs((prev) => [...prev, data.log as TabLog]);
+          setStatusMessage(
+            isPinned
+              ? "Pinned moment saved to Supabase Content Log."
+              : "Captured and saved content log."
+          );
+          setErrorMessage(null);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Capture failed";
+        setErrorMessage(msg);
+      } finally {
+        setIsCapturingChunk(false);
+      }
+    },
+    [buildHeaders]
+  );
+
+  const startAudioMonitor = (stream: MediaStream) => {
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      setHasAudioTrack(false);
+      return;
+    }
+    setHasAudioTrack(true);
+
+    try {
+      const audioCtx = new AudioContext();
+      const source = audioCtx.createMediaStreamSource(
+        new MediaStream(audioTracks)
+      );
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+
+      audioContextRef.current = audioCtx;
+      analyserRef.current = analyser;
+
+      const dataArray = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        if (!analyserRef.current) return;
+        analyserRef.current.getByteFrequencyData(dataArray);
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i++) {
+          sum += dataArray[i];
+        }
+        const avg = sum / dataArray.length;
+        setAudioLevel(Math.min(100, Math.round((avg / 128) * 100)));
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    } catch {
+      // AudioContext may fail if unsupported
+    }
+
+    try {
+      const audioStream = new MediaStream(audioTracks);
+      const recorder = new MediaRecorder(audioStream, {
+        mimeType: MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : undefined,
+      });
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start(1000);
+    } catch {
+      mediaRecorderRef.current = null;
+    }
+  };
+
+  const handleStartCapture = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    try {
+      type ExtendedDisplayMediaOptions = DisplayMediaStreamOptions & {
+        preferCurrentTab?: boolean;
+      };
+
+      let displayOptions: ExtendedDisplayMediaOptions;
+      if (captureTarget === "tab") {
+        displayOptions = {
+          video: { displaySurface: "browser" },
+          audio: true,
+          preferCurrentTab: false,
+        };
+      } else if (captureTarget === "window") {
+        displayOptions = {
+          video: { displaySurface: "window" },
+          audio: true,
+        };
+      } else {
+        displayOptions = {
+          video: { displaySurface: "monitor" },
+          audio: true,
+        };
+      }
+
+      const stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+      streamRef.current = stream;
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+      }
+
+      // Create Supabase session
+      const sessionRes = await fetch("/api/sessions", {
+        method: "POST",
+        headers: buildHeaders(),
+        body: JSON.stringify({
+          session_type: sessionMode,
+          target_chat_filter:
+            sessionMode === "chat" ? targetChatFilter.trim() || null : null,
+        }),
+      });
+
+      const sessionData = (await sessionRes.json()) as {
+        session?: TabSession;
+        error?: string;
+      };
+
+      if (!sessionRes.ok || !sessionData.session) {
+        cleanupMedia();
+        setErrorMessage(
+          sessionData.error ||
+            "Could not create session in Supabase. Check your Supabase credentials."
+        );
+        return;
+      }
+
+      const newSession = sessionData.session;
+      setCurrentSessionId(newSession.id);
+      sessionIdRef.current = newSession.id;
+      setLogs([]);
+      setFinalNote(null);
+      setElapsedSeconds(0);
+      elapsedRef.current = 0;
+      setIsPaused(false);
+      isPausedRef.current = false;
+      setIsRecording(true);
+      isRecordingRef.current = true;
+      setSupabaseConnected(true);
+
+      startAudioMonitor(stream);
+
+      // Handle user stopping screen share from browser native bar
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          if (isRecordingRef.current) {
+            void handleStopAndSummarize();
+          }
+        };
+      }
+
+      clockTimerRef.current = setInterval(() => {
+        if (!isPausedRef.current) {
+          setElapsedSeconds((prev) => prev + 1);
+        }
+      }, 1000);
+
+      captureTimerRef.current = setInterval(() => {
+        if (!isPausedRef.current && isRecordingRef.current) {
+          void sendCaptureChunk(false);
+        }
+      }, CAPTURE_INTERVAL_MS);
+
+      setStatusMessage("Recording active. Capturing every 15 seconds.");
+    } catch (err) {
+      cleanupMedia();
+      const msg =
+        err instanceof Error ? err.message : "Screen capture was cancelled.";
+      setErrorMessage(msg);
+    }
+  };
+
+  const handleTogglePause = () => {
+    const nextPaused = !isPaused;
+    setIsPaused(nextPaused);
+    isPausedRef.current = nextPaused;
+    if (mediaRecorderRef.current) {
+      try {
+        if (nextPaused && mediaRecorderRef.current.state === "recording") {
+          mediaRecorderRef.current.pause();
+        } else if (!nextPaused && mediaRecorderRef.current.state === "paused") {
+          mediaRecorderRef.current.resume();
+        }
+      } catch {
+        // Ignore pause/resume errors
+      }
+    }
+    setStatusMessage(nextPaused ? "Capture paused." : "Capture resumed.");
+  };
+
+  const handlePinMoment = () => {
+    if (!isRecording || sessionMode !== "chat") return;
+    void sendCaptureChunk(true);
+  };
+
+  const handleStopAndSummarize = async () => {
+    const sid = sessionIdRef.current;
+    setIsRecording(false);
+    isRecordingRef.current = false;
+    setIsPaused(false);
+    isPausedRef.current = false;
+
+    // Capture one final chunk before stopping if we have an active stream
+    if (sid && streamRef.current) {
+      await sendCaptureChunk(false);
+    }
+
+    cleanupMedia();
+
+    if (!sid) return;
+
+    setIsSummarizing(true);
+    setStatusMessage("Synthesizing structured notes...");
+    setErrorMessage(null);
+
+    try {
+      const res = await fetch(`/api/sessions/${sid}/summarize`, {
+        method: "POST",
+        headers: buildHeaders(),
+      });
+      const data = (await res.json()) as {
+        final_note?: StructuredNote;
+        error?: string;
+      };
+
+      if (!res.ok || !data.final_note) {
+        setErrorMessage(data.error || "Failed to generate structured note.");
+        setStatusMessage(null);
+        return;
+      }
+
+      setFinalNote(data.final_note);
+      setStatusMessage("Note generated and saved to Supabase.");
+      void fetchSavedSessions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Summarization failed.";
+      setErrorMessage(msg);
+    } finally {
+      setIsSummarizing(false);
+    }
+  };
+
+  const handleLoadSession = async (sessionId: string) => {
+    if (!sessionId) return;
+    setErrorMessage(null);
+    setStatusMessage("Loading saved session...");
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`, {
+        headers: buildHeaders(),
+      });
+      const data = (await res.json()) as {
+        session?: TabSession;
+        logs?: TabLog[];
+        error?: string;
+      };
+
+      if (!res.ok || !data.session) {
+        setErrorMessage(data.error || "Failed to load session.");
+        return;
+      }
+
+      setCurrentSessionId(data.session.id);
+      setSessionMode(data.session.session_type === "chat" ? "chat" : "meeting");
+      setTargetChatFilter(data.session.target_chat_filter || "");
+      setLogs(data.logs || []);
+      setFinalNote(data.session.final_note || null);
+      setStatusMessage(`Loaded "${data.session.title}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load session";
+      setErrorMessage(msg);
+    }
+  };
+
+  // Status badges
+  const hasCustomApiKey =
+    credentials.aiProvider === "groq"
+      ? Boolean(credentials.groqKey.trim())
+      : Boolean(credentials.geminiKey.trim());
+
+  const hasCustomSupabase =
+    Boolean(credentials.supabaseUrl.trim()) &&
+    Boolean(credentials.supabaseKey.trim());
+
+  const hasEnvSupabase =
+    Boolean(ENV_SUPABASE_URL.trim()) && Boolean(ENV_SUPABASE_KEY.trim());
+
+  const supabaseReady =
+    supabaseConnected === true || hasCustomSupabase || hasEnvSupabase;
+
+  return (
+    <div className="flex min-h-screen flex-col bg-white text-slate-900">
+      {/* Top Header */}
+      <header className="sticky top-0 z-30 border-b border-sky-100 bg-white/95 backdrop-blur-xs">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-5 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-600 text-white shadow-xs">
+              <FileText className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-slate-900">
+                TabNote <span className="text-sky-600">AI</span>
+              </h1>
+              <p className="text-xs text-slate-500">
+                Content-only screen &amp; audio note synthesizer
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* API Keys Badge */}
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                hasCustomApiKey
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                  : "border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100"
+              }`}
+              title="Click to configure Gemini or Groq API keys"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  hasCustomApiKey ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>
+                API Keys:{" "}
+                {hasCustomApiKey
+                  ? credentials.aiProvider === "groq"
+                    ? "Groq Ready"
+                    : "Gemini Ready"
+                  : "Env Fallback"}
+              </span>
+            </button>
+
+            {/* Supabase Badge */}
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                supabaseReady
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                  : "border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100"
+              }`}
+              title="Click to configure Supabase URL & Anon Key"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  supabaseReady ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
+              <span>
+                Supabase: {supabaseReady ? "Connected" : "Needs Setup"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              Configure Keys
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Error / Status Banner */}
+      {(errorMessage || statusMessage) && (
+        <div className="border-b border-sky-100 bg-sky-50/50 px-5 py-2">
+          <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2 text-xs">
+            {errorMessage ? (
+              <span className="font-medium text-rose-600">{errorMessage}</span>
+            ) : (
+              <span className="font-medium text-sky-700">{statusMessage}</span>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMessage(null);
+                setStatusMessage(null);
+              }}
+              className="text-slate-400 hover:text-slate-600"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Split-Screen Layout */}
+      <main className="mx-auto grid w-full max-w-[1440px] flex-1 grid-cols-1 gap-6 p-5 lg:grid-cols-12">
+        {/* LEFT PANE: Capture Controls, Preview & Real-time Supabase Content Log */}
+        <section className="flex flex-col gap-5 lg:col-span-5">
+          {/* Mode & Target Card */}
+          <div className="rounded-2xl border border-sky-100 bg-white p-5 shadow-xs">
+            {/* Session Mode Toggle */}
+            <div className="mb-4">
+              <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-500">
+                1. Session Mode
+              </label>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => setSessionMode("meeting")}
+                  className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs font-semibold transition ${
+                    sessionMode === "meeting"
+                      ? "border-sky-600 bg-sky-50 text-sky-800 ring-1 ring-sky-600"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  <Users className="h-4 w-4 shrink-0 text-sky-600" />
+                  <div>
+                    <div>Meeting / Lecture</div>
+                    <div className="text-[10px] font-normal text-slate-500">
+                      Full session end-to-end
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => setSessionMode("chat")}
+                  className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs font-semibold transition ${
+                    sessionMode === "chat"
+                      ? "border-sky-600 bg-sky-50 text-sky-800 ring-1 ring-sky-600"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  <MessageSquareText className="h-4 w-4 shrink-0 text-sky-600" />
+                  <div>
+                    <div>Chat Thread</div>
+                    <div className="text-[10px] font-normal text-slate-500">
+                      Filtered + Pin moments
+                    </div>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            {/* Chat Thread Filter Input */}
+            {sessionMode === "chat" && (
+              <div className="mb-4 rounded-xl border border-sky-100 bg-sky-50/60 p-3">
+                <label className="mb-1.5 block text-xs font-semibold text-sky-900">
+                  Target Chat / Person / Topic
+                </label>
+                <input
+                  type="text"
+                  disabled={isRecording}
+                  value={targetChatFilter}
+                  onChange={(e) => setTargetChatFilter(e.target.value)}
+                  placeholder='e.g. "Only chat with Tripathi" or "Hackathon discussion"'
+                  className="w-full rounded-lg border border-sky-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-100 disabled:bg-slate-100"
+                />
+                <p className="mt-1 text-[11px] text-sky-700">
+                  Unrelated chats and sidebars are automatically ignored and never
+                  saved.
+                </p>
+              </div>
+            )}
+
+            {/* 3-Way macOS Capture Target Selector */}
+            <div className="mb-4">
+              <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-500">
+                2. Capture Target
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => setCaptureTarget("tab")}
+                  className={`flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-medium transition ${
+                    captureTarget === "tab"
+                      ? "border-sky-600 bg-sky-50 text-sky-800 ring-1 ring-sky-600"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  <Layers className="h-4 w-4 text-sky-600" />
+                  <span>Selected Tab</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => setCaptureTarget("window")}
+                  className={`flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-medium transition ${
+                    captureTarget === "window"
+                      ? "border-sky-600 bg-sky-50 text-sky-800 ring-1 ring-sky-600"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  <AppWindow className="h-4 w-4 text-sky-600" />
+                  <span>Selected Window</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => setCaptureTarget("screen")}
+                  className={`flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-medium transition ${
+                    captureTarget === "screen"
+                      ? "border-sky-600 bg-sky-50 text-sky-800 ring-1 ring-sky-600"
+                      : "border-slate-200 bg-white text-slate-600 hover:border-sky-300"
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  <Monitor className="h-4 w-4 text-sky-600" />
+                  <span>Entire Screen</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Recording Controls */}
+            <div className="flex flex-wrap items-center gap-2">
+              {!isRecording ? (
+                <button
+                  type="button"
+                  disabled={isSummarizing}
+                  onClick={() => void handleStartCapture()}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-sky-700 disabled:opacity-60"
+                >
+                  <Radio className="h-4 w-4" />
+                  Start Capture
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleTogglePause}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs font-semibold text-sky-800 transition hover:bg-sky-100"
+                  >
+                    {isPaused ? (
+                      <>
+                        <Play className="h-3.5 w-3.5" /> Resume
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="h-3.5 w-3.5" /> Pause
+                      </>
+                    )}
+                  </button>
+
+                  {sessionMode === "chat" && (
+                    <button
+                      type="button"
+                      disabled={isCapturingChunk}
+                      onClick={handlePinMoment}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-60"
+                    >
+                      <Pin className="h-3.5 w-3.5" />
+                      Pin This Moment
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => void handleStopAndSummarize()}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white shadow-xs transition hover:bg-slate-800"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    Stop &amp; Generate Note
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Live Preview & Audio Level */}
+          <div className="rounded-2xl border border-sky-100 bg-white p-4 shadow-xs">
+            <div className="mb-2.5 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+                <Video className="h-4 w-4 text-sky-600" />
+                <span>Live Capture Preview</span>
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                {isRecording && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-rose-600">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        isPaused ? "bg-amber-500" : "animate-pulse bg-rose-500"
+                      }`}
+                    />
+                    {isPaused ? "PAUSED" : "REC"} {formatElapsedLabel(elapsedSeconds)}
+                  </span>
+                )}
+                {isCapturingChunk && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600">
+                    <Loader2 className="h-3 w-3 animate-spin" /> Syncing...
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-sky-100 bg-slate-950">
+              <video
+                ref={videoRef}
+                autoPlay
+                muted
+                playsInline
+                className="h-full w-full object-contain"
+              />
+              {!isRecording && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-sky-50/90 p-4 text-center">
+                  <Monitor className="mb-2 h-8 w-8 text-sky-500" />
+                  <p className="text-xs font-medium text-slate-600">
+                    Select a mode and target above, then click{" "}
+                    <span className="font-semibold text-sky-700">
+                      Start Capture
+                    </span>
+                    .
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Live Web Audio Level Bar */}
+            <div className="mt-3 flex items-center gap-3">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                <Mic className="h-3.5 w-3.5 text-sky-600" />
+                <span>Audio</span>
+              </div>
+              <div className="h-2 flex-1 overflow-hidden rounded-full bg-sky-100">
+                <div
+                  className="h-full rounded-full bg-sky-600 transition-all duration-100"
+                  style={{ width: `${hasAudioTrack ? audioLevel : 0}%` }}
+                />
+              </div>
+              <span className="w-16 text-right text-[11px] text-slate-500">
+                {isRecording
+                  ? hasAudioTrack
+                    ? `${audioLevel}%`
+                    : "No audio"
+                  : "Idle"}
+              </span>
+            </div>
+          </div>
+
+          {/* Real-time Supabase Content Log */}
+          <div className="flex flex-1 flex-col rounded-2xl border border-sky-100 bg-white p-4 shadow-xs">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-600">
+                <Activity className="h-4 w-4 text-sky-600" />
+                <span>Supabase Content Log</span>
+              </div>
+              <span className="rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
+                {logs.length} {logs.length === 1 ? "entry" : "entries"}
+              </span>
+            </div>
+
+            <div className="max-h-72 flex-1 space-y-2.5 overflow-y-auto pr-1">
+              {logs.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-sky-200 bg-sky-50/30 p-5 text-center text-xs text-slate-500">
+                  Extracted content chunks will appear here every 15 seconds
+                  while capturing.
+                </div>
+              ) : (
+                logs.map((log) => (
+                  <div
+                    key={log.id}
+                    className={`rounded-xl border p-3 text-xs ${
+                      log.is_pinned
+                        ? "border-amber-200 bg-amber-50/50"
+                        : "border-sky-100 bg-sky-50/30"
+                    }`}
+                  >
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="font-mono text-[11px] font-semibold text-sky-700">
+                        {log.timestamp_label || "Captured"}
+                      </span>
+                      {log.is_pinned && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                          <Pin className="h-2.5 w-2.5" /> Pinned
+                        </span>
+                      )}
+                    </div>
+                    {log.combined_summary && (
+                      <p className="font-medium text-slate-800">
+                        {log.combined_summary}
+                      </p>
+                    )}
+                    {log.visual_content && (
+                      <p className="mt-1 text-slate-600">
+                        <span className="font-semibold text-slate-700">
+                          Visual:
+                        </span>{" "}
+                        {log.visual_content}
+                      </p>
+                    )}
+                    {log.audio_transcript && (
+                      <p className="mt-1 text-slate-600">
+                        <span className="font-semibold text-slate-700">
+                          Audio:
+                        </span>{" "}
+                        {log.audio_transcript}
+                      </p>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* RIGHT PANE: Generated Structured Note + Saved Sessions + PDF Export */}
+        <section className="flex flex-col rounded-2xl border border-sky-100 bg-white p-6 shadow-xs lg:col-span-7">
+          {/* Toolbar */}
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-sky-100 pb-4">
+            <div className="flex items-center gap-2">
+              <ClipboardList className="h-5 w-5 text-sky-600" />
+              <h2 className="text-base font-bold text-slate-900">
+                Structured Note
+              </h2>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Saved Sessions Dropdown */}
+              <div className="relative flex items-center">
+                <FolderOpen className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-sky-600" />
+                <select
+                  aria-label="Saved Sessions"
+                  value={currentSessionId || ""}
+                  onChange={(e) => void handleLoadSession(e.target.value)}
+                  className="rounded-lg border border-sky-200 bg-sky-50/70 py-1.5 pl-8 pr-7 text-xs font-medium text-slate-700 outline-none transition focus:border-sky-500"
+                >
+                  <option value="">Saved Sessions ({savedSessions.length})</option>
+                  {savedSessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title} ({s.session_type})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Save Note as PDF */}
+              <button
+                type="button"
+                disabled={!finalNote}
+                onClick={() => finalNote && exportNoteToPdf(finalNote)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-sky-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Save Note as PDF
+              </button>
+            </div>
+          </div>
+
+          {/* Note Content */}
+          {isSummarizing ? (
+            <div className="flex flex-1 flex-col items-center justify-center py-20 text-center">
+              <Loader2 className="mb-3 h-9 w-9 animate-spin text-sky-600" />
+              <p className="text-sm font-semibold text-slate-800">
+                Generating your structured note...
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                Synthesizing chronological logs with{" "}
+                {credentials.aiProvider === "groq"
+                  ? "openai/gpt-oss-20b"
+                  : "gemini-3.8-flash"}
+                .
+              </p>
+            </div>
+          ) : !finalNote ? (
+            <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-sky-200 bg-sky-50/20 p-10 text-center">
+              <FileText className="mb-3 h-10 w-10 text-sky-400" />
+              <h3 className="text-sm font-semibold text-slate-800">
+                No Note Generated Yet
+              </h3>
+              <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
+                Start a capture session on the left and click{" "}
+                <span className="font-semibold text-slate-700">
+                  Stop &amp; Generate Note
+                </span>{" "}
+                when finished, or select a previous session from the{" "}
+                <span className="font-semibold text-sky-700">
+                  Saved Sessions
+                </span>{" "}
+                dropdown.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {/* Title */}
+              <div>
+                <h3 className="text-xl font-bold tracking-tight text-slate-900">
+                  {finalNote.title}
+                </h3>
+              </div>
+
+              {/* Summary */}
+              <div className="rounded-xl border border-sky-100 bg-sky-50/40 p-4">
+                <h4 className="mb-1.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                  Summary
+                </h4>
+                <p className="text-sm leading-relaxed text-slate-700">
+                  {finalNote.summary}
+                </p>
+              </div>
+
+              {/* Key Points */}
+              {finalNote.key_points.length > 0 && (
+                <div>
+                  <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                    Key Points
+                  </h4>
+                  <ul className="space-y-2">
+                    {finalNote.key_points.map((point, idx) => (
+                      <li
+                        key={idx}
+                        className="flex items-start gap-2.5 text-sm text-slate-700"
+                      >
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
+                        <span>{point}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Detailed Breakdown */}
+              {finalNote.details_and_context.length > 0 && (
+                <div>
+                  <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                    Detailed Breakdown
+                  </h4>
+                  <div className="space-y-3">
+                    {finalNote.details_and_context.map((item, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-xl border border-slate-200 bg-white p-4"
+                      >
+                        <h5 className="text-sm font-semibold text-slate-900">
+                          {item.topic}
+                        </h5>
+                        <p className="mt-1 text-sm leading-relaxed text-slate-600">
+                          {item.explanation}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Action Items */}
+              {finalNote.action_items.length > 0 && (
+                <div>
+                  <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-sky-700">
+                    Action Items
+                  </h4>
+                  <ul className="space-y-2 rounded-xl border border-sky-100 bg-sky-50/30 p-4">
+                    {finalNote.action_items.map((action, idx) => (
+                      <li
+                        key={idx}
+                        className="flex items-start gap-2.5 text-sm text-slate-800"
+                      >
+                        <span className="mt-1 h-3.5 w-3.5 shrink-0 rounded-sm border-2 border-sky-600" />
+                        <span>{action}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      </main>
+
+      <SettingsModal
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        credentials={credentials}
+        onSave={handleSaveCredentials}
+      />
+    </div>
+  );
+}
